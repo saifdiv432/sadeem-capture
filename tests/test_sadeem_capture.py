@@ -76,7 +76,7 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
                             pipe_str = app.build_pipeline_str(node_id=42, fd=3, level=level)
                             self.assertTrue(len(pipe_str) > 0)
 
-                            launch_str = pipe_str if has_va else pipe_str.replace("vapostproc", "videoconvert")
+                            launch_str = pipe_str if has_va else pipe_str.replace("(memory:DMABuf)", "").replace("vapostproc", "videoconvert")
                             # Verify that Gst.parse_launch successfully builds the pipeline
                             try:
                                 pipe = Gst.parse_launch(launch_str)
@@ -114,7 +114,7 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
                 self.assertIn("add-borders=true", pipe_str, f"Window mode ({res}, {codec}) must include add-borders=true")
                 self.assertIn("pixel-aspect-ratio=1/1", pipe_str, f"Window mode ({res}, {codec}) must include pixel-aspect-ratio=1/1")
 
-                launch_str = pipe_str if has_va else pipe_str.replace("vapostproc", "videoconvert")
+                launch_str = pipe_str if has_va else pipe_str.replace("(memory:DMABuf)", "").replace("vapostproc", "videoconvert")
                 pipe = Gst.parse_launch(launch_str)
                 self.assertIsNotNone(pipe, f"Gst.parse_launch failed for window mode ({res}, {codec})")
 
@@ -141,7 +141,7 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
             self.assertIn("vapostproc", pipe_str, f"Screen native ({codec}) must use vapostproc")
             self.assertNotIn("videoscale", pipe_str, f"Screen native ({codec}) must not contain videoscale")
 
-            launch_str = pipe_str if has_va else pipe_str.replace("vapostproc", "videoconvert")
+            launch_str = pipe_str if has_va else pipe_str.replace("(memory:DMABuf)", "").replace("vapostproc", "videoconvert")
             pipe = Gst.parse_launch(launch_str)
             self.assertIsNotNone(pipe, f"Gst.parse_launch failed for screen native ({codec})")
 
