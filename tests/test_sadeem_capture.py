@@ -53,6 +53,7 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
 
         total_tested = 0
 
+        has_va = Gst.ElementFactory.find("vapostproc") is not None
         for mode in modes:
             for res in resolutions:
                 for codec in codecs:
@@ -75,9 +76,10 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
                             pipe_str = app.build_pipeline_str(node_id=42, fd=3, level=level)
                             self.assertTrue(len(pipe_str) > 0)
 
+                            launch_str = pipe_str if has_va else pipe_str.replace("vapostproc", "videoconvert")
                             # Verify that Gst.parse_launch successfully builds the pipeline
                             try:
-                                pipe = Gst.parse_launch(pipe_str)
+                                pipe = Gst.parse_launch(launch_str)
                                 self.assertIsNotNone(pipe)
                                 total_tested += 1
                             except Exception as e:
@@ -91,6 +93,7 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
 
     def test_window_mode_pipeline_preserves_aspect_ratio(self):
         """Verifies that window mode pipelines always include videoscale add-borders=true and pixel-aspect-ratio=1/1."""
+        has_va = Gst.ElementFactory.find("vapostproc") is not None
         for res in ["native", "1080p", "720p"]:
             for codec in ["h264", "h265"]:
                 args = argparse.Namespace(
@@ -111,11 +114,13 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
                 self.assertIn("add-borders=true", pipe_str, f"Window mode ({res}, {codec}) must include add-borders=true")
                 self.assertIn("pixel-aspect-ratio=1/1", pipe_str, f"Window mode ({res}, {codec}) must include pixel-aspect-ratio=1/1")
 
-                pipe = Gst.parse_launch(pipe_str)
+                launch_str = pipe_str if has_va else pipe_str.replace("vapostproc", "videoconvert")
+                pipe = Gst.parse_launch(launch_str)
                 self.assertIsNotNone(pipe, f"Gst.parse_launch failed for window mode ({res}, {codec})")
 
     def test_screen_native_preserves_dmabuf(self):
         """Verifies that full screen native recording uses zero-copy memory:DMABuf pipeline."""
+        has_va = Gst.ElementFactory.find("vapostproc") is not None
         for codec in ["h264", "h265"]:
             args = argparse.Namespace(
                 mode="screen",
@@ -136,7 +141,8 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
             self.assertIn("vapostproc", pipe_str, f"Screen native ({codec}) must use vapostproc")
             self.assertNotIn("videoscale", pipe_str, f"Screen native ({codec}) must not contain videoscale")
 
-            pipe = Gst.parse_launch(pipe_str)
+            launch_str = pipe_str if has_va else pipe_str.replace("vapostproc", "videoconvert")
+            pipe = Gst.parse_launch(launch_str)
             self.assertIsNotNone(pipe, f"Gst.parse_launch failed for screen native ({codec})")
 
     def test_selection_crop_no_green_bar_or_chroma_shift(self):
