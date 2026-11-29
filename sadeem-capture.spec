@@ -18,6 +18,7 @@ Requires:       pipewire-gstreamer
 Requires:       wl-clipboard
 Requires:       hicolor-icon-theme
 Recommends:     (ffmpeg or ffmpeg-free)
+Recommends:     gstreamer1-plugin-libav
 Recommends:     pulseaudio-utils
 Recommends:     sadeem-gallery
 
