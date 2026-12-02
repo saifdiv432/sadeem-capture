@@ -152,6 +152,7 @@ def get_connected_microphones():
     mics = []
 
     # 1. First probe via Gst.DeviceMonitor (native PipeWire GStreamer)
+    monitor = None
     try:
         monitor = Gst.DeviceMonitor.new()
         monitor.add_filter("Audio/Source", None)
@@ -185,21 +186,32 @@ def get_connected_microphones():
                     "is_default": is_default,
                     "is_monitor": False,
                 })
-        monitor.stop()
-    except Exception as exc:
+    except Exception:
         pass
+    finally:
+        if monitor is not None:
+            try:
+                monitor.stop()
+            except Exception:
+                pass
 
     # 2. Fallback or augment via pactl if Gst.DeviceMonitor was empty
     if not mics and shutil.which("pactl"):
         try:
+            pactl_env = os.environ.copy()
+            pactl_env["LC_ALL"] = "C"
             # Query default source
             def_source = ""
-            info_proc = subprocess.run(["pactl", "info"], capture_output=True, text=True, timeout=2)
+            info_proc = subprocess.run(
+                ["pactl", "info"], capture_output=True, text=True, timeout=2, env=pactl_env
+            )
             for line in info_proc.stdout.splitlines():
                 if line.startswith("Default Source:"):
                     def_source = line.split(":", 1)[1].strip()
 
-            proc = subprocess.run(["pactl", "list", "sources"], capture_output=True, text=True, timeout=2)
+            proc = subprocess.run(
+                ["pactl", "list", "sources"], capture_output=True, text=True, timeout=2, env=pactl_env
+            )
             cur_name = None
             cur_desc = None
             for line in proc.stdout.splitlines():

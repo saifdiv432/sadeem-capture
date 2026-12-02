@@ -324,9 +324,15 @@ def generate_screenshot_path() -> str:
     screenshots_dir = os.path.join(pics_dir, folder_name)
     os.makedirs(screenshots_dir, exist_ok=True)
 
-    now_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    now = datetime.datetime.now()
+    now_str = now.strftime("%Y-%m-%d_%H-%M-%S") + f"-{now.microsecond // 1000:03d}"
     prefix = i18n.t("filename_prefix")
-    return os.path.join(screenshots_dir, f"{prefix}_{now_str}.png")
+    candidate = os.path.join(screenshots_dir, f"{prefix}_{now_str}.png")
+    idx = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(screenshots_dir, f"{prefix}_{now_str}_{idx}.png")
+        idx += 1
+    return candidate
 
 
 def _copy_worker(file_path: str):

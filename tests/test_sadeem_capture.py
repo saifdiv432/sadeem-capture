@@ -119,7 +119,9 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
                 self.assertIsNotNone(pipe, f"Gst.parse_launch failed for window mode ({res}, {codec})")
 
     def test_screen_native_preserves_dmabuf(self):
-        """Verifies that full screen native recording uses zero-copy memory:DMABuf pipeline."""
+        """Verifies Level 1 DMABuf/vapostproc is used ONLY when use_va_postproc=True and omitted when False."""
+        from unittest.mock import patch
+
         has_va = Gst.ElementFactory.find("vapostproc") is not None
         for codec in ["h264", "h265"]:
             args = argparse.Namespace(
@@ -135,13 +137,52 @@ class TestGstreamerPipelineGeneration(unittest.TestCase):
             )
             app = VideoRecorderApp(args)
             app.tmp_mkv = "/tmp/test_screen_temp.mkv"
-            pipe_str = app.build_pipeline_str(node_id=42, fd=3, level=1)
 
-            self.assertIn("memory:DMABuf", pipe_str, f"Screen native ({codec}) must preserve memory:DMABuf")
-            self.assertIn("vapostproc", pipe_str, f"Screen native ({codec}) must use vapostproc")
-            self.assertNotIn("videoscale", pipe_str, f"Screen native ({codec}) must not contain videoscale")
+            # When uses_va_postproc=True, Level 1 must use memory:DMABuf and vapostproc
+            va_spec = {
+                "codec": codec,
+                "name": f"va{codec}enc",
+                "pipeline_str": f"va{codec}enc",
+                "full_str": f"va{codec}enc ! {codec}parse",
+                "parser": f"{codec}parse",
+                "is_hardware": True,
+                "uses_va_postproc": True,
+                "yuv_format": "NV12",
+            }
+            with patch("recorder.build_video_encoder_spec", return_value=va_spec):
+                pipe_va = app.build_pipeline_str(node_id=42, fd=3, level=1)
+            self.assertIn("memory:DMABuf", pipe_va)
+            self.assertIn("vapostproc", pipe_va)
+            self.assertNotIn("videoscale", pipe_va)
 
-            launch_str = pipe_str if has_va else pipe_str.replace("(memory:DMABuf)", "").replace("vapostproc", "videoconvert")
+            # When uses_va_postproc=False (e.g. NVIDIA or software x264/x265), Level 1 must NOT include DMABuf or vapostproc
+            sw_spec = {
+                "codec": codec,
+                "name": "x264enc" if codec == "h264" else "x265enc",
+                "pipeline_str": "x264enc speed-preset=ultrafast tune=zerolatency",
+                "full_str": "x264enc speed-preset=ultrafast tune=zerolatency ! h264parse",
+                "parser": "h264parse",
+                "is_hardware": False,
+                "uses_va_postproc": False,
+                "yuv_format": "I420",
+            }
+            with patch("recorder.build_video_encoder_spec", return_value=sw_spec):
+                pipe_sw = app.build_pipeline_str(node_id=42, fd=3, level=1)
+            self.assertNotIn("memory:DMABuf", pipe_sw)
+            self.assertNotIn("vapostproc", pipe_sw)
+            self.assertNotIn("videoscale", pipe_sw)
+            self.assertIsNotNone(Gst.parse_launch(pipe_sw))
+
+            # Also verify VideoRecorder omits DMABuf/vapostproc when uses_va_postproc=False
+            vr = video_recorder.VideoRecorder(mode="screen", resolution="native", codec=codec, output_path="/tmp/vr_sw.mp4")
+            with patch("capture.video_recorder.build_video_encoder_spec", return_value=sw_spec):
+                vr_pipe_sw = vr._build_pipeline_string(42, 3, level=1)
+            self.assertNotIn("memory:DMABuf", vr_pipe_sw)
+            self.assertNotIn("vapostproc", vr_pipe_sw)
+
+            # And live pipeline check with host active encoder
+            live_pipe = app.build_pipeline_str(node_id=42, fd=3, level=1)
+            launch_str = live_pipe if has_va else live_pipe.replace("(memory:DMABuf)", "").replace("vapostproc", "videoconvert")
             pipe = Gst.parse_launch(launch_str)
             self.assertIsNotNone(pipe, f"Gst.parse_launch failed for screen native ({codec})")
 
@@ -528,6 +569,12 @@ class TestPortalI18nAndSystemIntegration(unittest.TestCase):
         for lang in expected_langs:
             for k in ("setting_resolution", "setting_framerate", "setting_codec"):
                 self.assertTrue(len(i18n.t(k, lang=lang)) > 0, f"Missing {k} for {lang}")
+        self.assertNotEqual(i18n.t("setting_resolution", lang="ar"), i18n.t("setting_resolution", lang="en"))
+        self.assertNotEqual(i18n.t("setting_codec", lang="ar"), i18n.t("setting_codec", lang="en"))
+        self.assertNotEqual(i18n.t("setting_framerate", lang="fr"), i18n.t("setting_framerate", lang="zh"))
+        distinct_res = {i18n.t("setting_resolution", lang=l) for l in expected_langs}
+        self.assertGreaterEqual(len(distinct_res), 8)
+        self.assertNotEqual(i18n.t("filename_video_prefix", lang="zh"), "Sadeem_Luping")
 
     def test_capture_client_non_gnome_kde_safety(self):
         from unittest import mock
@@ -553,6 +600,132 @@ class TestPortalI18nAndSystemIntegration(unittest.TestCase):
             self.assertIn(tok, spec)
         with open(os.path.join(REPO_ROOT, "LICENSE"), "r", encoding="utf-8") as f:
             self.assertIn("Version 3, 29 June 2007", f.read())
+
+    def test_audio_encoder_selection_in_recorder_and_probe(self):
+        from unittest.mock import patch
+        from capture import media_probe
+
+        # Probe fallback chain: avenc_aac -> fdkaacenc -> opusenc
+        with patch("capture.media_probe.is_gst_element_available", side_effect=lambda n: n == "opusenc"):
+            enc = media_probe.probe_audio_encoder()
+            self.assertEqual(enc["name"], "opusenc")
+            self.assertEqual(enc["parser"], "opusparse")
+
+        with patch("capture.media_probe.is_gst_element_available", side_effect=lambda n: n == "fdkaacenc"):
+            enc = media_probe.probe_audio_encoder()
+            self.assertEqual(enc["name"], "fdkaacenc")
+            self.assertEqual(enc["parser"], "aacparse")
+
+        # Recorder must honor probed audio encoder instead of hardcoding avenc_aac
+        args = argparse.Namespace(
+            mode="screen", crop="", monitor="0", resolution="native",
+            fps="60", codec="h264", audio="both", mic="alsa_input.test", cursor=True,
+        )
+        app = VideoRecorderApp(args)
+        app.tmp_mkv = "/tmp/test_audio_probe.mkv"
+        with patch("capture.media_probe.probe_audio_encoder", return_value={
+            "name": "opusenc", "pipeline_str": "opusenc", "parser": "opusparse",
+        }):
+            pipe_str = app.build_pipeline_str(42, 3, level=2)
+        self.assertIn("opusenc ! opusparse", pipe_str)
+        self.assertNotIn("avenc_aac", pipe_str)
+        self.assertIsNotNone(Gst.parse_launch(pipe_str))
+
+    def test_mic_sanitization_blocks_gst_injection(self):
+        bad_mics = [
+            'foo" ! filesink location="/tmp/pwn',
+            "mic;id",
+            "mic\n! fakesink",
+            "mic name with spaces",
+        ]
+        for bad in bad_mics:
+            with self.assertRaises(ValueError):
+                video_recorder.sanitize_gst_device_name(bad)
+
+            args = argparse.Namespace(
+                mode="screen", crop="", monitor="0", resolution="native",
+                fps="60", codec="h264", audio="mic", mic=bad, cursor=True,
+            )
+            app = VideoRecorderApp(args)
+            app.tmp_mkv = "/tmp/test_mic_inj.mkv"
+            with self.assertRaises(ValueError):
+                app.build_pipeline_str(42, 3, level=2)
+
+            vr = video_recorder.VideoRecorder(audio_mode="mic", microphone_id=bad, output_path="/tmp/vr_inj.mp4")
+            with self.assertRaises(ValueError):
+                vr._build_pipeline_string(42, 3)
+
+        self.assertEqual(
+            video_recorder.sanitize_gst_device_name("alsa_input.pci-0000_00_1f.3.analog-stereo"),
+            "alsa_input.pci-0000_00_1f.3.analog-stereo",
+        )
+        self.assertEqual(video_recorder.sanitize_gst_device_name("@DEFAULT_SOURCE@"), "@DEFAULT_SOURCE@")
+
+    def test_media_probe_pactl_lc_all_c_and_monitor_stop_finally(self):
+        from unittest.mock import MagicMock, patch
+        from capture import media_probe
+
+        fake_monitor = MagicMock()
+        fake_monitor.get_devices.side_effect = RuntimeError("monitor error")
+
+        seen_envs = []
+
+        def fake_run(cmd, **_kwargs):
+            seen_envs.append((cmd, _kwargs.get("env", {})))
+            res = MagicMock()
+            if cmd == ["pactl", "info"]:
+                res.stdout = "Default Source: alsa_input.usb-mic\n"
+            else:
+                res.stdout = (
+                    "Source #1\n"
+                    "Name: alsa_input.usb-mic\n"
+                    "Description: USB Microphone\n\n"
+                )
+            return res
+
+        with patch.object(media_probe.Gst.DeviceMonitor, "new", return_value=fake_monitor), \
+             patch("capture.media_probe.shutil.which", return_value="/usr/bin/pactl"), \
+             patch("capture.media_probe.subprocess.run", side_effect=fake_run):
+            mics = media_probe.get_connected_microphones()
+
+        fake_monitor.stop.assert_called_once()
+        self.assertEqual(len(seen_envs), 2)
+        for _cmd, env in seen_envs:
+            self.assertEqual(env.get("LC_ALL"), "C")
+        self.assertEqual(mics[0]["id"], "alsa_input.usb-mic")
+
+    def test_screenshot_path_has_unique_millisecond_suffix(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("capture_client.GLib.get_user_special_dir", return_value=tmp):
+                p1 = capture_client.generate_screenshot_path()
+                with open(p1, "wb") as f:
+                    f.write(b"1")
+                p2 = capture_client.generate_screenshot_path()
+                self.assertNotEqual(p1, p2)
+                self.assertRegex(os.path.basename(p1), r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-\d{3}\.png$")
+
+    def test_portal_close_on_open_pipewire_remote_failure(self):
+        from unittest.mock import MagicMock, patch
+        args = argparse.Namespace(
+            mode="screen", crop="", monitor="0", resolution="native",
+            fps="60", codec="h264", audio="none", mic="", cursor=True,
+        )
+        app = VideoRecorderApp(args)
+        fake_portal = MagicMock()
+        fake_portal.request_screencast.return_value = ("success", 42, -1)
+        with patch("recorder.ScreenCastPortalSession", return_value=fake_portal):
+            rc = app.run()
+        self.assertEqual(rc, 1)
+        fake_portal.close.assert_called_once()
+
+        vr = video_recorder.VideoRecorder()
+        fake_portal_vr = MagicMock()
+        fake_portal_vr.request_screencast.return_value = ("success", 42, -1)
+        with patch("capture.video_recorder.ScreenCastPortalSession", return_value=fake_portal_vr):
+            status = vr.start()
+        self.assertEqual(status, "error")
+        fake_portal_vr.close.assert_called_once()
 
 
 if __name__ == "__main__":

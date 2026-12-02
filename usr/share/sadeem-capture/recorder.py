@@ -22,7 +22,12 @@ gi.require_version("Gst", "1.0")
 from gi.repository import GLib, Gio, Gst
 
 from capture.portal_screencast import ScreenCastPortalSession
-from capture.video_recorder import attach_even_crop_caps_probe, build_video_encoder_spec
+from capture.video_recorder import (
+    attach_even_crop_caps_probe,
+    build_video_encoder_spec,
+    sanitize_gst_device_name,
+    sanitize_gst_path,
+)
 from capture import media_probe
 import i18n
 
@@ -53,7 +58,7 @@ class VideoRecorderApp:
         self._got_video_frame = False
         self._fallback_triggered = False
 
-    def build_pipeline_str(self, node_id: int, fd: int, level: int = 1) -> str:
+    def build_pipeline_str(self, node_id: int, fd: int, level: int = 1, set_props_externally: bool = False) -> str:
         codec = self.args.codec.lower()
         fps = int(self.args.fps) if int(self.args.fps) in (30, 60) else 60
         res = self.args.resolution.lower()
@@ -70,24 +75,23 @@ class VideoRecorderApp:
         elif res == "720p":
             size_props = ",width=1280,height=720"
 
-        # Level 1: Zero-copy DMA-BUF (screen mode at native resolution)
-        if level == 1 and self.args.mode == "screen" and res == "native":
-            if use_va_postproc:
-                va_caps = "video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709"
-                video_pipeline = (
-                    f"pipewiresrc fd={fd} path=\"{node_id}\" do-timestamp=true keepalive-time=1000 ! "
-                    f"video/x-raw(memory:DMABuf),pixel-aspect-ratio=1/1 ! vapostproc ! {va_caps} ! {rate_elem} ! "
-                    f"{vqueue} ! {enc_str} ! queue ! mux."
-                )
-            else:
-                yuv_fmt = v_enc["yuv_format"]
-                color_prop = ",colorimetry=bt709" if yuv_fmt == "I420" else ""
-                video_pipeline = (
-                    f"pipewiresrc fd={fd} path=\"{node_id}\" do-timestamp=true keepalive-time=1000 ! "
-                    f"video/x-raw(memory:DMABuf),pixel-aspect-ratio=1/1 ! vapostproc ! "
-                    f"video/x-raw,format={yuv_fmt}{color_prop},pixel-aspect-ratio=1/1 ! {rate_elem} ! "
-                    f"{vqueue} ! {enc_str} ! queue ! mux."
-                )
+        # Level 1: Zero-copy DMA-BUF (screen mode at native resolution with VA postproc)
+        if level == 1 and self.args.mode == "screen" and res == "native" and use_va_postproc:
+            va_caps = "video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709"
+            video_pipeline = (
+                f"pipewiresrc fd={fd} path=\"{node_id}\" do-timestamp=true keepalive-time=1000 ! "
+                f"video/x-raw(memory:DMABuf),pixel-aspect-ratio=1/1 ! vapostproc ! {va_caps} ! {rate_elem} ! "
+                f"{vqueue} ! {enc_str} ! queue ! mux."
+            )
+        elif level == 1 and self.args.mode == "screen" and res == "native":
+            yuv_fmt = v_enc["yuv_format"]
+            color_prop = ",colorimetry=bt709" if yuv_fmt == "I420" else ""
+            video_pipeline = (
+                f"pipewiresrc fd={fd} path=\"{node_id}\" do-timestamp=true keepalive-time=1000 ! "
+                f"video/x-raw,pixel-aspect-ratio=1/1 ! videoconvert ! "
+                f"video/x-raw,format={yuv_fmt}{color_prop},pixel-aspect-ratio=1/1 ! {rate_elem} ! "
+                f"{vqueue} ! {enc_str} ! queue ! mux."
+            )
         else:
             # Level 2: Fixate pixel-aspect-ratio=1/1 on BGRx BEFORE videocrop and vapostproc
             # to prevent unfixated upstream PAR (e.g. 1/2147483647) overflowing gst_va_vpp_fixate_size.
@@ -127,29 +131,34 @@ class VideoRecorderApp:
         audio_pipeline = ""
         a_caps = "audio/x-raw,rate=48000,channels=2"
         q_audio = "queue max-size-buffers=0 max-size-time=1000000000 max-size-bytes=0"
+        a_enc = media_probe.probe_audio_encoder()
+        a_enc_str = f"{a_enc['pipeline_str']} ! {a_enc['parser']}"
+        safe_mic = sanitize_gst_device_name(self.args.mic)
+        mic_dev = "" if set_props_externally else (f'device="{safe_mic}"' if safe_mic else "")
         if audio_mode == "system":
             audio_pipeline = (
                 f'pulsesrc device="@DEFAULT_SINK@.monitor" ! {q_audio} ! audioconvert ! audioresample ! '
-                f"{a_caps} ! avenc_aac ! aacparse ! queue ! mux."
+                f"{a_caps} ! {a_enc_str} ! queue ! mux."
             )
         elif audio_mode == "mic":
-            mic_dev = f"device=\"{self.args.mic}\"" if self.args.mic else ""
             audio_pipeline = (
-                f"pulsesrc {mic_dev} ! {q_audio} ! audioconvert ! audioresample ! "
-                f"{a_caps} ! avenc_aac ! aacparse ! queue ! mux."
+                f"pulsesrc name=micsrc {mic_dev} ! {q_audio} ! audioconvert ! audioresample ! "
+                f"{a_caps} ! {a_enc_str} ! queue ! mux."
             )
         elif audio_mode == "both":
-            mic_dev = f"device=\"{self.args.mic}\"" if self.args.mic else ""
             audio_pipeline = (
                 f'pulsesrc device="@DEFAULT_SINK@.monitor" ! {q_audio} ! audioconvert ! audioresample ! {a_caps} ! queue ! mixer. '
-                f"pulsesrc {mic_dev} ! {q_audio} ! audioconvert ! audioresample ! {a_caps} ! queue ! mixer. "
-                f"audiomixer name=mixer ! audioconvert ! audioresample ! {a_caps} ! avenc_aac ! aacparse ! queue ! mux."
+                f"pulsesrc name=micsrc {mic_dev} ! {q_audio} ! audioconvert ! audioresample ! {a_caps} ! queue ! mixer. "
+                f"audiomixer name=mixer ! audioconvert ! audioresample ! {a_caps} ! {a_enc_str} ! queue ! mux."
             )
 
-        full_pipeline = (
-            f"{video_pipeline} {audio_pipeline} "
-            f"matroskamux name=mux ! filesink location=\"{self.tmp_mkv}\""
-        )
+        if set_props_externally:
+            sink_str = "matroskamux name=mux ! filesink name=filesink"
+        else:
+            safe_mkv = sanitize_gst_path(self.tmp_mkv)
+            sink_str = f'matroskamux name=mux ! filesink name=filesink location="{safe_mkv}"'
+
+        full_pipeline = f"{video_pipeline} {audio_pipeline} {sink_str}"
         return full_pipeline
 
     def run(self) -> int:
@@ -180,9 +189,13 @@ class VideoRecorderApp:
 
         if status == "canceled":
             # Portal dialog dismissed by user: exit code 2
+            self.portal.close()
+            self.portal = None
             return 2
         if status != "success" or node_id is None or fd < 0:
             print("[Recorder] Failed to obtain screencast portal session", file=sys.stderr)
+            self.portal.close()
+            self.portal = None
             return 1
 
         self.node_id = node_id
@@ -199,9 +212,9 @@ class VideoRecorderApp:
                 self.portal.close()
                 return 1
 
-        # 3. Register signal handlers for clean SIGINT / SIGTERM stop
-        signal.signal(signal.SIGINT, self._handle_signal)
-        signal.signal(signal.SIGTERM, self._handle_signal)
+        # 3. Register GLib unix signal handlers for clean SIGINT / SIGTERM stop
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self._handle_signal)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self._handle_signal)
 
         self.is_running = True
         # Output status to listening captureUI
@@ -263,11 +276,30 @@ class VideoRecorderApp:
         self._teardown_pipeline()
         self.current_level = level
         self._got_video_frame = False
-        pipe_str = self.build_pipeline_str(self.node_id, self.fd, level=level)
+        dup_fd = -1
+        if self.fd >= 0:
+            try:
+                dup_fd = os.dup(self.fd)
+            except OSError as e:
+                print(f"[Recorder] Failed to duplicate PipeWire fd on Level {level}: {e}", file=sys.stderr)
+                return False
         try:
+            safe_mic = sanitize_gst_device_name(self.args.mic)
+            pipe_str = self.build_pipeline_str(self.node_id, dup_fd, level=level, set_props_externally=True)
             self.pipeline = Gst.parse_launch(pipe_str)
+            fs = self.pipeline.get_by_name("filesink")
+            if fs and self.tmp_mkv:
+                fs.set_property("location", self.tmp_mkv)
+            ms = self.pipeline.get_by_name("micsrc")
+            if ms and safe_mic:
+                ms.set_property("device", safe_mic)
         except Exception as e:
             print(f"[Recorder] Pipeline parse error on Level {level}: {e}", file=sys.stderr)
+            if dup_fd >= 0:
+                try:
+                    os.close(dup_fd)
+                except OSError:
+                    pass
             self.pipeline = None
             return False
 
@@ -295,10 +327,11 @@ class VideoRecorderApp:
             self._switch_to_level2()
         return GLib.SOURCE_REMOVE
 
-    def _handle_signal(self, signum, frame):
+    def _handle_signal(self, *_args):
         if not self.stop_requested:
             self.stop_requested = True
             GLib.idle_add(self._do_stop)
+        return GLib.SOURCE_REMOVE
 
     def _do_stop(self):
         if self.pipeline and self.is_running:
@@ -322,22 +355,31 @@ class VideoRecorderApp:
         elif t == Gst.MessageType.ERROR:
             err, debug = message.parse_error()
             err_lower = f"{err} {debug or ''}".lower()
-            is_negotiation = (
+            is_recoverable_l1 = (
                 "not-negotiated" in err_lower
                 or "negotiation" in err_lower
                 or "not negotiated" in err_lower
+                or "dmabuf" in err_lower
+                or "vamemory" in err_lower
+                or "vapostproc" in err_lower
+                or "allocation" in err_lower
+                or "internal data stream error" in err_lower
+                or "not-linked" in err_lower
+                or "could not link" in err_lower
                 or err.matches(Gst.CoreError.quark(), Gst.CoreError.NEGOTIATION)
                 or err.matches(Gst.StreamError.quark(), Gst.StreamError.FORMAT)
+                or err.matches(Gst.StreamError.quark(), Gst.StreamError.FAILED)
             )
             if (
                 self.current_level == 1
                 and not self._got_video_frame
                 and not self._fallback_triggered
-                and is_negotiation
+                and not self.stop_requested
+                and is_recoverable_l1
             ):
                 self._fallback_triggered = True
                 print(
-                    f"[Recorder] Level 1 DMABuf negotiation error ({err}), falling back to Level 2...",
+                    f"[Recorder] Level 1 DMABuf/pipeline error ({err}), falling back to Level 2...",
                     file=sys.stderr,
                 )
                 GLib.idle_add(self._switch_to_level2_idle)
@@ -360,7 +402,8 @@ class VideoRecorderApp:
             print("[Recorder] Recording file is empty or missing", file=sys.stderr)
             return 1
 
-        # Remux temporary MKV to MP4 with FFmpeg
+        # Remux temporary MKV to MP4 with FFmpeg (atomic temp file + generous timeout for long recordings)
+        tmp_mp4 = self.final_mp4 + ".tmp.mp4"
         remux_cmd = [
             "ffmpeg",
             "-y",
@@ -368,12 +411,13 @@ class VideoRecorderApp:
             "-i", self.tmp_mkv,
             "-c", "copy",
             "-movflags", "+faststart",
-            self.final_mp4,
+            tmp_mp4,
         ]
 
         try:
-            res = subprocess.run(remux_cmd, capture_output=True, timeout=15)
-            if res.returncode == 0 and os.path.isfile(self.final_mp4) and os.path.getsize(self.final_mp4) > 0:
+            res = subprocess.run(remux_cmd, capture_output=True, timeout=300)
+            if res.returncode == 0 and os.path.isfile(tmp_mp4) and os.path.getsize(tmp_mp4) > 0:
+                os.replace(tmp_mp4, self.final_mp4)
                 # Success: delete tmp mkv
                 try:
                     os.unlink(self.tmp_mkv)
@@ -385,6 +429,12 @@ class VideoRecorderApp:
                 return 0
         except Exception as e:
             print(f"[Recorder] FFmpeg remuxing error: {e}", file=sys.stderr)
+        finally:
+            if os.path.exists(tmp_mp4):
+                try:
+                    os.unlink(tmp_mp4)
+                except Exception:
+                    pass
 
         # Fallback: keep MKV if remuxing failed
         fb_prefix = i18n.t("filename_video_prefix") or "Sadeem_Recording"

@@ -1,5 +1,5 @@
 Name:           sadeem-capture
-Version:        %{?pkg_version}%{!?pkg_version:1.0.0}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.1}
 Release:        1
 Summary:        Sadeem Capture — PipeWire & GStreamer DMA-BUF Screen Recorder and Capture Client
 License:        GPL-3.0-or-later
@@ -58,5 +58,12 @@ install -m 0644 usr/share/sadeem-capture/capture/*.py %{buildroot}%{_datadir}/sa
 %{_datadir}/sadeem-capture/capture/*.py
 
 %changelog
+* Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.1-1
+- Fix i18n.t(lang=...) parameter handling and Chinese recording filename prefix
+- Use probed audio encoder and omit DMABuf/vapostproc when use_va_postproc=False
+- Add Level 2 fallback in VideoRecorder, dup PipeWire fd, and close leaked portal sessions/timers
+- Sanitize GStreamer mic/path inputs, raise FFmpeg remux timeout with atomic replace, use GLib.unix_signal_add, LC_ALL=C pactl, and unique screenshot names
+- Add unit tests for i18n, audio encoder probing, DMABuf gating, mic sanitization, and pactl LC_ALL=C
+
 * Sun Nov 29 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.0-1
 - Initial standalone RPM release (v1.0.0) split from Sadeem OS

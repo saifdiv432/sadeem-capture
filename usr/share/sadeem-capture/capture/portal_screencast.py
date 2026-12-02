@@ -231,8 +231,11 @@ class ScreenCastPortalSession:
         req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{req_token}"
         loop = GLib.MainLoop()
         response_data = []
+        completed = False
 
         def on_response(_conn, _sender, _path, _iface, _signal, params):
+            nonlocal completed
+            completed = True
             # Signature: (uint32 response, a{sv} results)
             unpacked = params.unpack()
             response_data.append((unpacked[0], unpacked[1]))
@@ -249,7 +252,7 @@ class ScreenCastPortalSession:
             on_response,
         )
 
-        timeout_id = None
+        timeout_id = 0
         try:
             # Invoke method
             self.bus.call_sync(
@@ -266,18 +269,36 @@ class ScreenCastPortalSession:
 
             # Timeout safety
             def on_timeout():
+                nonlocal timeout_id
+                timeout_id = 0
+                try:
+                    self.bus.call_sync(
+                        "org.freedesktop.portal.Desktop",
+                        req_path,
+                        "org.freedesktop.portal.Request",
+                        "Close",
+                        None,
+                        None,
+                        Gio.DBusCallFlags.NONE,
+                        1000,
+                        None,
+                    )
+                except Exception:
+                    pass
                 if loop.is_running():
                     loop.quit()
                 return GLib.SOURCE_REMOVE
 
-            timeout_id = GLib.timeout_add(timeout_ms, on_timeout)
-            loop.run()
+            if not completed:
+                timeout_id = GLib.timeout_add(timeout_ms, on_timeout)
+                loop.run()
         except Exception as exc:
             print(f"[Portal] Call {method_name} failed: {exc}", file=sys.stderr)
             return None
         finally:
             if timeout_id:
                 GLib.source_remove(timeout_id)
+                timeout_id = 0
             if sub_id:
                 self.bus.signal_unsubscribe(sub_id)
 

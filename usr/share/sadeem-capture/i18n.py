@@ -472,7 +472,7 @@ STRINGS = {
         "notif_recorded_body": "视频已保存 ({size}) 至:\n{path}",
         "rec_in_progress": "正在录制...",
         "stopping_rec": "正在保存录像...",
-        "filename_video_prefix": "Sadeem_Luping",
+        "filename_video_prefix": "Sadeem_Recording",
         "hint_recording_shortcuts": "Print: 静音截屏 | Shift+Print: 停止并保存录屏",
         "helper_disabled_warning": "Sadeem 桌面助手扩展已禁用。请启用它以正常截屏。",
         "error_capture_failed": "截屏失败",
@@ -481,8 +481,9 @@ STRINGS = {
 }
 
 
-def t(key, **kwargs):
-    bundle = STRINGS.get(LANG, STRINGS["ar"])
+def t(key, lang=None, **kwargs):
+    target_lang = lang if lang in STRINGS else LANG
+    bundle = STRINGS.get(target_lang, STRINGS["ar"])
     pattern = bundle.get(key) or STRINGS["en"].get(key) or STRINGS["ar"].get(key, key)
     if kwargs:
         try:

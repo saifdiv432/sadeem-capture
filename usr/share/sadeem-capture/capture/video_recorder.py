@@ -8,6 +8,7 @@ flexible audio mixing (system + mic), window stabilization, and clean MP4 finali
 
 import datetime
 import os
+import re
 import sys
 import time
 
@@ -27,6 +28,29 @@ if not Gst.is_initialized():
 
 from capture import media_probe
 from capture.portal_screencast import ScreenCastPortalSession
+
+
+_SAFE_GST_DEVICE_RE = re.compile(r"^[A-Za-z0-9_.:@+\-/]+$")
+
+
+def sanitize_gst_device_name(name: str) -> str:
+    """Validate PulseAudio/PipeWire device identifier to prevent Gst.parse_launch injection."""
+    if not name:
+        return ""
+    cleaned = str(name).strip()
+    if not cleaned:
+        return ""
+    if not _SAFE_GST_DEVICE_RE.fullmatch(cleaned):
+        raise ValueError(f"Unsafe audio device name rejected: {name!r}")
+    return cleaned
+
+
+def sanitize_gst_path(path: str) -> str:
+    """Validate and escape a filesystem path for safe Gst.parse_launch usage."""
+    raw = str(path or "")
+    if any(ch in raw for ch in ("\x00", "\n", "\r")):
+        raise ValueError("File path contains illegal control characters")
+    return raw.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def compute_even_crop_margins(
@@ -222,6 +246,11 @@ class VideoRecorder:
         self.is_recording = False
         self._stopping = False
         self.start_time = 0.0
+        self._current_level = 1
+        self._got_video_frame = False
+        self._fallback_triggered = False
+        self._node_id = None
+        self._pw_fd = -1
 
     def start(self):
         """
@@ -251,7 +280,7 @@ class VideoRecorder:
             self.portal = None
             return "canceled"
 
-        if status != "success" or node_id is None:
+        if status != "success" or node_id is None or pw_fd < 0:
             print("[VideoRecorder] Portal request failed.", file=sys.stderr)
             if self.client:
                 self.client.set_gnome_indicator_suppressed(False)
@@ -259,44 +288,30 @@ class VideoRecorder:
             self.portal = None
             return "error"
 
-        # 3. Build GStreamer Pipeline String
-        try:
-            pipeline_str = self._build_pipeline_string(node_id, pw_fd)
-            self.pipeline = Gst.parse_launch(pipeline_str)
-            if self.mode == "selection" and self.crop_box:
-                attach_even_crop_caps_probe(
-                    self.pipeline,
-                    "crop",
-                    int(self.crop_box[0] * self.scale_factor),
-                    int(self.crop_box[1] * self.scale_factor),
-                    int(self.crop_box[2] * self.scale_factor),
-                    int(self.crop_box[3] * self.scale_factor),
-                )
-        except Exception as exc:
-            print(f"[VideoRecorder] Failed to create GStreamer pipeline: {exc}", file=sys.stderr)
-            if self.client:
-                self.client.set_gnome_indicator_suppressed(False)
-            self.portal.close()
-            self.portal = None
-            return "error"
+        # 3. Build & start GStreamer Pipeline (Level 1 zero-copy or Level 2 fallback)
+        self._node_id = node_id
+        self._pw_fd = pw_fd
+        self._fallback_triggered = False
+        initial_level = 2 if (self.mode == "selection" and self.crop_box) else 1
+
+        if not self._setup_and_start_pipeline(initial_level):
+            if initial_level == 1:
+                self._fallback_triggered = True
+                if not self._setup_and_start_pipeline(2):
+                    if self.client:
+                        self.client.set_gnome_indicator_suppressed(False)
+                    self._cleanup_on_failure()
+                    return "error"
+            else:
+                if self.client:
+                    self.client.set_gnome_indicator_suppressed(False)
+                self._cleanup_on_failure()
+                return "error"
 
         # 4. Activate Halo if requested
         if self.halo_enabled and self.cursor_enabled and self.mode != "window":
             if self.client:
                 self.client.set_halo_active(True)
-
-        # 5. Activate bus watch before PLAYING
-        self._bus = self.pipeline.get_bus()
-        self._bus.add_signal_watch()
-        self._bus_watch_id = self._bus.connect("message", self._on_bus_message)
-
-        ret = self.pipeline.set_state(Gst.State.PLAYING)
-        if ret == Gst.StateChangeReturn.FAILURE:
-            print("[VideoRecorder] GStreamer failed to transition to PLAYING.", file=sys.stderr)
-            if self.client:
-                self.client.set_gnome_indicator_suppressed(False)
-            self._cleanup_on_failure()
-            return "error"
 
         self.is_recording = True
         self.start_time = time.time()
@@ -307,7 +322,101 @@ class VideoRecorder:
 
         return "success"
 
-    def _build_pipeline_string(self, node_id: int, pw_fd: int) -> str:
+    def _teardown_pipeline(self):
+        if self._bus and self._bus_watch_id:
+            try:
+                self._bus.disconnect(self._bus_watch_id)
+            except Exception:
+                pass
+            try:
+                self._bus.remove_signal_watch()
+            except Exception:
+                pass
+            self._bus_watch_id = None
+            self._bus = None
+        if self.pipeline:
+            try:
+                self.pipeline.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+            self.pipeline = None
+
+    def _setup_and_start_pipeline(self, level: int) -> bool:
+        self._teardown_pipeline()
+        self._current_level = level
+        self._got_video_frame = False
+        dup_fd = -1
+        if self._pw_fd >= 0:
+            try:
+                dup_fd = os.dup(self._pw_fd)
+            except OSError as exc:
+                print(f"[VideoRecorder] Failed to duplicate PipeWire fd (Level {level}): {exc}", file=sys.stderr)
+                return False
+        try:
+            safe_mic = sanitize_gst_device_name(self.microphone_id)
+            pipeline_str = self._build_pipeline_string(
+                self._node_id, dup_fd, level=level, set_props_externally=True
+            )
+            self.pipeline = Gst.parse_launch(pipeline_str)
+            fs = self.pipeline.get_by_name("filesink")
+            if fs and self.output_path:
+                fs.set_property("location", self.output_path)
+            ms = self.pipeline.get_by_name("micsrc")
+            if ms and safe_mic:
+                ms.set_property("device", safe_mic)
+        except Exception as exc:
+            print(f"[VideoRecorder] Failed to create GStreamer pipeline (Level {level}): {exc}", file=sys.stderr)
+            if dup_fd >= 0:
+                try:
+                    os.close(dup_fd)
+                except OSError:
+                    pass
+            self._teardown_pipeline()
+            return False
+
+        try:
+            if self.mode == "selection" and self.crop_box:
+                attach_even_crop_caps_probe(
+                    self.pipeline,
+                    "crop",
+                    int(self.crop_box[0] * self.scale_factor),
+                    int(self.crop_box[1] * self.scale_factor),
+                    int(self.crop_box[2] * self.scale_factor),
+                    int(self.crop_box[3] * self.scale_factor),
+                )
+            vqueue = self.pipeline.get_by_name("vqueue")
+            if vqueue:
+                sink_pad = vqueue.get_static_pad("sink")
+                if sink_pad:
+                    def _on_first_video_frame(_pad, _info):
+                        self._got_video_frame = True
+                        return Gst.PadProbeReturn.REMOVE
+                    sink_pad.add_probe(Gst.PadProbeType.BUFFER, _on_first_video_frame)
+        except Exception as exc:
+            print(f"[VideoRecorder] Failed to configure pipeline probes (Level {level}): {exc}", file=sys.stderr)
+            self._teardown_pipeline()
+            return False
+
+        self._bus = self.pipeline.get_bus()
+        self._bus.add_signal_watch()
+        self._bus_watch_id = self._bus.connect("message", self._on_bus_message)
+
+        ret = self.pipeline.set_state(Gst.State.PLAYING)
+        if ret == Gst.StateChangeReturn.FAILURE:
+            print(f"[VideoRecorder] GStreamer failed to transition to PLAYING (Level {level}).", file=sys.stderr)
+            self._teardown_pipeline()
+            return False
+        return True
+
+    def _switch_to_level2_idle(self):
+        if not self._stopping and self.is_recording:
+            if not self._setup_and_start_pipeline(2):
+                self._cleanup_on_failure()
+                if callable(self.on_stream_ended):
+                    self.on_stream_ended("Level 2 fallback failed")
+        return GLib.SOURCE_REMOVE
+
+    def _build_pipeline_string(self, node_id: int, pw_fd: int, level: int = 1, set_props_externally: bool = False) -> str:
         """Constructs robust, validated GStreamer pipeline string."""
         # Video Source
         if pw_fd >= 0:
@@ -342,7 +451,7 @@ class VideoRecorder:
         v_enc = build_video_encoder_spec(self.codec, self.framerate)
         is_native_screen = (self.mode == "screen" and self.resolution == "native")
         use_va_postproc = bool(v_enc.get("uses_va_postproc"))
-        use_va_dmabuf = is_native_screen and use_va_postproc and not crop_elem
+        use_va_dmabuf = (level == 1) and is_native_screen and use_va_postproc and not crop_elem
 
         scale_size_props = ""
         if self.resolution == "1080p":
@@ -370,7 +479,7 @@ class VideoRecorder:
 
         # Drop excess frames cleanly without duplicating on static screen
         rate_elem = f"videorate drop-only=true max-rate={self.framerate} !"
-        leaky_queue = "queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 !"
+        leaky_queue = "queue name=vqueue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 !"
 
         v_pipeline = (
             f"{v_src} ! {crop_elem} {conv_scale_caps} ! {rate_elem} "
@@ -381,6 +490,8 @@ class VideoRecorder:
         a_enc = media_probe.probe_audio_encoder()
         a_pipeline = ""
         a_caps = "audio/x-raw,rate=48000,channels=2"
+        safe_mic = sanitize_gst_device_name(self.microphone_id)
+        mic_prop = "" if set_props_externally else (f'device="{safe_mic}"' if safe_mic else "")
 
         if self.audio_mode == "system":
             a_pipeline = (
@@ -389,17 +500,21 @@ class VideoRecorder:
             )
         elif self.audio_mode == "mic":
             a_pipeline = (
-                f'pulsesrc device="{self.microphone_id}" ! queue max-size-buffers=0 max-size-time=1000000000 max-size-bytes=0 ! '
+                f"pulsesrc name=micsrc {mic_prop} ! queue max-size-buffers=0 max-size-time=1000000000 max-size-bytes=0 ! "
                 f"audioconvert ! audioresample ! {a_caps} ! {a_enc['pipeline_str']} ! {a_enc['parser']} ! queue ! mux."
             )
         elif self.audio_mode == "both":
             a_pipeline = (
                 f"audiomixer name=mix ! audioconvert ! audioresample ! {a_caps} ! {a_enc['pipeline_str']} ! {a_enc['parser']} ! queue ! mux. "
                 f'pulsesrc device="@DEFAULT_SINK@.monitor" ! queue max-size-buffers=0 max-size-time=1000000000 max-size-bytes=0 ! audioconvert ! audioresample ! {a_caps} ! mix. '
-                f'pulsesrc device="{self.microphone_id}" ! queue max-size-buffers=0 max-size-time=1000000000 max-size-bytes=0 ! audioconvert ! audioresample ! {a_caps} ! mix.'
+                f"pulsesrc name=micsrc {mic_prop} ! queue max-size-buffers=0 max-size-time=1000000000 max-size-bytes=0 ! audioconvert ! audioresample ! {a_caps} ! mix."
             )
 
-        mux_str = f'{media_probe.get_muxer_element()} name=mux ! filesink location="{self.output_path}"'
+        if set_props_externally:
+            mux_str = f"{media_probe.get_muxer_element()} name=mux ! filesink name=filesink"
+        else:
+            safe_out = sanitize_gst_path(self.output_path)
+            mux_str = f'{media_probe.get_muxer_element()} name=mux ! filesink name=filesink location="{safe_out}"'
 
         return f"{mux_str} {v_pipeline} {a_pipeline}"
 
@@ -413,6 +528,35 @@ class VideoRecorder:
                 GLib.idle_add(self.on_stream_ended, None)
         elif mtype == Gst.MessageType.ERROR:
             err, debug = message.parse_error()
+            err_lower = f"{err} {debug or ''}".lower()
+            is_recoverable_l1 = (
+                "not-negotiated" in err_lower
+                or "negotiation" in err_lower
+                or "not negotiated" in err_lower
+                or "dmabuf" in err_lower
+                or "vamemory" in err_lower
+                or "vapostproc" in err_lower
+                or "allocation" in err_lower
+                or "internal data stream error" in err_lower
+                or "not-linked" in err_lower
+                or "could not link" in err_lower
+                or err.matches(Gst.CoreError.quark(), Gst.CoreError.NEGOTIATION)
+                or err.matches(Gst.StreamError.quark(), Gst.StreamError.FORMAT)
+                or err.matches(Gst.StreamError.quark(), Gst.StreamError.FAILED)
+            )
+            if (
+                self._current_level == 1
+                and not self._got_video_frame
+                and not self._fallback_triggered
+                and is_recoverable_l1
+            ):
+                self._fallback_triggered = True
+                print(
+                    f"[VideoRecorder] Level 1 DMABuf/pipeline error ({err}), falling back to Level 2...",
+                    file=sys.stderr,
+                )
+                GLib.idle_add(self._switch_to_level2_idle)
+                return
             err_str = f"{err} ({debug})"
             print(f"[VideoRecorder] Stream ERROR received from bus: {err_str}", file=sys.stderr)
             if callable(self.on_stream_ended):
