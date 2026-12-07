@@ -971,5 +971,131 @@ class TestPhase1CriticalAndPerformanceFixes(unittest.TestCase):
                 self.assertEqual(portal_screencast.get_restore_token("screen"), "good_new_tok")
 
 
+class TestPhase2StabilityCropClipboardAndI18n(unittest.TestCase):
+    """Tests Phase 2 collision-free recording paths, stream-end stop speed, negative crop margins, clipboard kill, and i18n."""
+
+    def test_generate_recording_path_avoids_same_second_collision(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("capture.video_recorder.GLib.get_user_special_dir", return_value=tmp):
+                p1 = video_recorder.generate_recording_path()
+                with open(p1, "wb") as f:
+                    f.write(b"0")
+                p2 = video_recorder.generate_recording_path()
+                self.assertNotEqual(p1, p2)
+                self.assertTrue(p1.endswith(".mp4"))
+                self.assertTrue(p2.endswith("_1.mp4"))
+
+    def test_video_recorder_stop_after_stream_ended_skips_4s_wait(self):
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_mp4 = os.path.join(tmp, "done.mp4")
+            with open(out_mp4, "wb") as f:
+                f.write(b"123456")
+
+            vr = video_recorder.VideoRecorder(output_path=out_mp4)
+            vr.is_recording = True
+            vr.start_time = 1.0
+            fake_pipe = MagicMock()
+            fake_bus = MagicMock()
+            fake_pipe.get_bus.return_value = fake_bus
+            vr.pipeline = fake_pipe
+            vr._bus = fake_bus
+            vr._bus_watch_id = 10
+            vr.portal = MagicMock()
+
+            class FakeEosMsg:
+                type = video_recorder.Gst.MessageType.EOS
+
+            with patch.object(video_recorder.GLib, "idle_add") as mock_idle:
+                vr._on_bus_message(fake_bus, FakeEosMsg())
+            self.assertFalse(vr.is_recording)
+            self.assertTrue(vr._stream_ended)
+            self.assertEqual(mock_idle.call_args[0][0], vr._handle_stream_ended_idle)
+
+            # Calling stop() from callback/caller skips send_event(EOS) and 4s timed_pop_filtered
+            ok, path, fsize, _dur = vr.stop()
+            self.assertTrue(ok)
+            self.assertEqual(path, out_mp4)
+            self.assertEqual(fsize, 6)
+            fake_pipe.send_event.assert_not_called()
+            fake_bus.timed_pop_filtered.assert_not_called()
+            fake_pipe.set_state.assert_called_with(video_recorder.Gst.State.NULL)
+
+    def test_negative_crop_margins_reduce_width_and_height_without_shift(self):
+        left, top, right, bottom, ew, eh = video_recorder.compute_even_crop_margins(
+            -20, -10, 200, 100, 1920, 1080
+        )
+        self.assertEqual((left, top, ew, eh), (0, 0, 180, 90))
+        self.assertEqual((left + ew + right, top + eh + bottom), (1920, 1080))
+
+        left2, top2, right2, bottom2, ew2, eh2 = video_recorder.compute_even_crop_margins(
+            -25, -5, 200, 100, 1920, 1080
+        )
+        self.assertEqual((left2, top2, ew2, eh2), (0, 0, 174, 94))
+        self.assertEqual((left2 + ew2 + right2, top2 + eh2 + bottom2), (1920, 1080))
+
+    def test_capture_client_import_clipboard_kill_and_gallery_check(self):
+        import importlib.util
+        from unittest.mock import MagicMock, patch
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+            tf.write(b"png")
+            tmp_png = tf.name
+        try:
+            # 1. _copy_worker kills wl-copy on TimeoutExpired
+            fake_proc = MagicMock()
+            fake_proc.wait.side_effect = [capture_client.subprocess.TimeoutExpired("wl-copy", 3.0), 0]
+            with patch("capture_client.subprocess.Popen", return_value=fake_proc):
+                capture_client._copy_worker(tmp_png)
+            fake_proc.kill.assert_called_once()
+
+            # 2. launch_gallery_editor skips spawning if sadeem-gallery missing
+            with patch("capture_client.shutil.which", return_value=None), \
+                 patch("capture_client.subprocess.Popen") as mock_popen:
+                capture_client.launch_gallery_editor(tmp_png)
+            mock_popen.assert_not_called()
+
+            # 3. capture_client imports cleanly even if CAPTURE_DIR is absent from sys.path
+            cc_path = os.path.join(CAPTURE_DIR, "capture_client.py")
+            spec = importlib.util.spec_from_file_location("isolated_capture_client", cc_path)
+            mod = importlib.util.module_from_spec(spec)
+            orig_i18n = sys.modules.pop("i18n", None)
+            orig_path = list(sys.path)
+            try:
+                sys.path = [p for p in sys.path if os.path.abspath(p) != os.path.abspath(CAPTURE_DIR)]
+                spec.loader.exec_module(mod)
+                self.assertIsNotNone(mod.i18n)
+            finally:
+                sys.path = orig_path
+                if orig_i18n is not None:
+                    sys.modules["i18n"] = orig_i18n
+        finally:
+            if os.path.exists(tmp_png):
+                os.unlink(tmp_png)
+
+    def test_i18n_detect_lang_fallback_is_rtl_french_stopping_and_keys(self):
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANGUAGE": "fa:en", "LANG": ""}, clear=False):
+            self.assertEqual(i18n.detect_lang(), "en")
+
+        with patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANGUAGE": "", "LANG": "ja_JP.UTF-8"}, clear=False):
+            self.assertEqual(i18n.detect_lang(), "en")
+
+        self.assertTrue(i18n.is_rtl("ar"))
+        self.assertTrue(i18n.is_rtl("fa"))
+        self.assertFalse(i18n.is_rtl("fr"))
+        self.assertFalse(i18n.is_rtl("en"))
+
+        self.assertNotEqual(i18n.t("stopping_rec", lang="fr"), i18n.t("rec_in_progress", lang="fr"))
+
+        base_keys = set(i18n.STRINGS["ar"].keys())
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            self.assertEqual(set(i18n.STRINGS[lang].keys()), base_keys, f"Key mismatch for {lang}")
+
+
 if __name__ == "__main__":
     unittest.main()

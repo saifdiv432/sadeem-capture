@@ -14,17 +14,19 @@ def detect_lang():
     for var in ("LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"):
         val = os.environ.get(var, "")
         if val:
-            code = val.split(":")[0].split(".")[0].split("_")[0].split("@")[0].lower()
-            if code in SUPPORTED_LANGUAGES:
-                return code
-    return "ar"
+            for item in val.split(":"):
+                code = item.split(".")[0].split("_")[0].split("@")[0].lower()
+                if code in SUPPORTED_LANGUAGES:
+                    return code
+    return "en"
 
 
 LANG = detect_lang()
 
 
-def is_rtl():
-    return LANG == "ar"
+def is_rtl(lang=None):
+    target = (lang or LANG or "en").split(".")[0].split("_")[0].split("@")[0].lower()
+    return target in {"ar", "he", "fa", "ur"}
 
 
 STRINGS = {
@@ -156,7 +158,7 @@ STRINGS = {
         "notif_recorded_title": "Enregistrement vidéo enregistré",
         "notif_recorded_body": "Vidéo enregistrée ({size}) dans :\n{path}",
         "rec_in_progress": "Enregistrement en cours...",
-        "stopping_rec": "Enregistrement en cours...",
+        "stopping_rec": "Enregistrement en cours de sauvegarde...",
         "filename_video_prefix": "Enregistrement_Sadeem",
         "hint_recording_shortcuts": "Print : Capture silencieuse | Shift+Print : Arrêter l'enregistrement",
         "helper_disabled_warning": "L'extension Sadeem Desktop Helper est désactivée. Veuillez l'activer.",

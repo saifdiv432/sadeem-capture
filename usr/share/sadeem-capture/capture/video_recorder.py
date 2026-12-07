@@ -81,6 +81,13 @@ def compute_even_crop_margins(
     px_w = int(round(crop_w * sx_factor))
     px_h = int(round(crop_h * sy_factor))
 
+    if px_x < 0:
+        px_w = max(2, px_w + px_x)
+        px_x = 0
+    if px_y < 0:
+        px_h = max(2, px_h + px_y)
+        px_y = 0
+
     fw = max(2, int(frame_w) & ~1)
     fh = max(2, int(frame_h) & ~1)
     left = min(max(0, px_x & ~1), max(0, fw - 2))
@@ -309,7 +316,12 @@ def generate_recording_path() -> str:
     os.makedirs(recordings_dir, exist_ok=True)
 
     now_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    return os.path.join(recordings_dir, f"{prefix}_{now_str}.mp4")
+    candidate = os.path.join(recordings_dir, f"{prefix}_{now_str}.mp4")
+    idx = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(recordings_dir, f"{prefix}_{now_str}_{idx}.mp4")
+        idx += 1
+    return candidate
 
 
 class VideoRecorder:
@@ -351,6 +363,7 @@ class VideoRecorder:
         self._bus_watch_id = None
         self.is_recording = False
         self._stopping = False
+        self._stream_ended = False
         self.start_time = 0.0
         self._current_level = 1
         self._got_video_frame = False
@@ -367,6 +380,8 @@ class VideoRecorder:
         """
         if self.is_recording:
             return "success"
+        self._stopping = False
+        self._stream_ended = False
 
         # 1. Suppress GNOME built-in yellow indicator BEFORE portal session request
         if self.client:
@@ -655,8 +670,10 @@ class VideoRecorder:
         mtype = message.type
         if mtype == Gst.MessageType.EOS:
             print("[VideoRecorder] Stream EOS received from bus.", file=sys.stderr)
-            if callable(self.on_stream_ended):
-                GLib.idle_add(self.on_stream_ended, None)
+            self._stream_ended = True
+            self.is_recording = False
+            self._detach_bus_watch()
+            GLib.idle_add(self._handle_stream_ended_idle, None)
         elif mtype == Gst.MessageType.ERROR:
             if self._switching_level and not self._got_video_frame:
                 return
@@ -712,8 +729,20 @@ class VideoRecorder:
                 return
             err_str = f"{err} ({debug})"
             print(f"[VideoRecorder] Stream ERROR received from bus: {err_str}", file=sys.stderr)
-            if callable(self.on_stream_ended):
-                GLib.idle_add(self.on_stream_ended, err_str)
+            self._stream_ended = True
+            self.is_recording = False
+            self._detach_bus_watch()
+            GLib.idle_add(self._handle_stream_ended_idle, err_str)
+
+    def _handle_stream_ended_idle(self, err_str=None):
+        if callable(self.on_stream_ended):
+            try:
+                self.on_stream_ended(err_str)
+            except Exception:
+                pass
+        if not self._stopping:
+            self._cleanup_on_failure()
+        return GLib.SOURCE_REMOVE
 
     def stop(self):
         """
@@ -721,7 +750,7 @@ class VideoRecorder:
         and shutting down GStreamer and Portal.
         Returns: (success: bool, output_path: str, file_size: int, duration_sec: float)
         """
-        if self._stopping or not self.is_recording or not self.pipeline:
+        if self._stopping or not self.pipeline or (not self.is_recording and not self._stream_ended):
             return False, "", 0, 0.0
 
         self._stopping = True
@@ -738,31 +767,22 @@ class VideoRecorder:
                     pass
 
             # 2. Disconnect bus watch before sending EOS so internal bus watch doesn't double-fire
-            if self._bus and self._bus_watch_id:
-                try:
-                    self._bus.disconnect(self._bus_watch_id)
-                except Exception:
-                    pass
-                try:
-                    self._bus.remove_signal_watch()
-                except Exception:
-                    pass
-                self._bus_watch_id = None
-                self._bus = None
+            self._detach_bus_watch()
 
-            # 3. Send EOS event to flush MP4 moov atom & finalize file
-            self.pipeline.send_event(Gst.Event.new_eos())
+            if not self._stream_ended:
+                # 3. Send EOS event to flush MP4 moov atom & finalize file
+                self.pipeline.send_event(Gst.Event.new_eos())
 
-            # 4. Wait on bus for EOS (up to 4 seconds timeout)
-            bus = self.pipeline.get_bus()
-            msg = bus.timed_pop_filtered(
-                4 * Gst.SECOND,
-                Gst.MessageType.EOS | Gst.MessageType.ERROR,
-            )
+                # 4. Wait on bus for EOS (up to 4 seconds timeout)
+                bus = self.pipeline.get_bus()
+                msg = bus.timed_pop_filtered(
+                    4 * Gst.SECOND,
+                    Gst.MessageType.EOS | Gst.MessageType.ERROR,
+                )
 
-            if msg and msg.type == Gst.MessageType.ERROR:
-                err, debug = msg.parse_error()
-                print(f"[VideoRecorder] Error during stop EOS flush: {err} ({debug})", file=sys.stderr)
+                if msg and msg.type == Gst.MessageType.ERROR:
+                    err, debug = msg.parse_error()
+                    print(f"[VideoRecorder] Error during stop EOS flush: {err} ({debug})", file=sys.stderr)
 
             # 5. Set state to NULL
             self.pipeline.set_state(Gst.State.NULL)

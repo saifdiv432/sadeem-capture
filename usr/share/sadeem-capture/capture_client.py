@@ -19,7 +19,17 @@ gi.require_version("Gio", "2.0")
 gi.require_version("GLib", "2.0")
 from gi.repository import Gio, GLib
 
-import i18n
+try:
+    import i18n
+except ImportError:
+    import importlib.util
+    _i18n_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "i18n.py")
+    if os.path.isfile(_i18n_path):
+        _spec = importlib.util.spec_from_file_location("i18n", _i18n_path)
+        i18n = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(i18n)
+    else:
+        i18n = None
 
 
 class CaptureClient:
@@ -320,13 +330,13 @@ def generate_screenshot_path() -> str:
     pics_dir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
     if not pics_dir:
         pics_dir = os.path.expanduser("~/Pictures")
-    folder_name = i18n.t("folder_screenshots") or "Screenshots"
+    folder_name = (i18n.t("folder_screenshots") if i18n else None) or "Screenshots"
     screenshots_dir = os.path.join(pics_dir, folder_name)
     os.makedirs(screenshots_dir, exist_ok=True)
 
     now = datetime.datetime.now()
     now_str = now.strftime("%Y-%m-%d_%H-%M-%S") + f"-{now.microsecond // 1000:03d}"
-    prefix = i18n.t("filename_prefix")
+    prefix = (i18n.t("filename_prefix") if i18n else None) or "Screenshot"
     candidate = os.path.join(screenshots_dir, f"{prefix}_{now_str}.png")
     idx = 1
     while os.path.exists(candidate):
@@ -336,6 +346,7 @@ def generate_screenshot_path() -> str:
 
 
 def _copy_worker(file_path: str):
+    proc = None
     try:
         with open(file_path, "rb") as f:
             proc = subprocess.Popen(
@@ -347,7 +358,20 @@ def _copy_worker(file_path: str):
                 start_new_session=True,
             )
             proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        print("[CaptureClient] Async clipboard copy timed out", file=sys.stderr)
     except Exception as e:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
         print(f"[CaptureClient] Async clipboard copy error: {e}", file=sys.stderr)
 
 
@@ -361,7 +385,7 @@ def copy_file_to_clipboard(file_path: str) -> bool:
 
 
 def launch_gallery_editor(file_path: str):
-    if not os.path.isfile(file_path):
+    if not os.path.isfile(file_path) or not shutil.which("sadeem-gallery"):
         return
     try:
         if shutil.which("systemd-run"):
