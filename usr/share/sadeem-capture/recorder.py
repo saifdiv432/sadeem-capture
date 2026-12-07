@@ -9,6 +9,7 @@ Zero GTK/GUI overhead; runs purely during recording.
 
 import argparse
 import datetime
+import fcntl
 import os
 import signal
 import subprocess
@@ -55,15 +56,24 @@ class VideoRecorderApp:
         self.node_id = None
         self.fd = -1
         self._bus_watch_id = 0
+        self._active_bus = None
+        self._force_quit_id = 0
+        self._signal_ids = []
         self._got_video_frame = False
         self._fallback_triggered = False
+        self._level3_triggered = False
+        self._switching_level = False
 
     def build_pipeline_str(self, node_id: int, fd: int, level: int = 1, set_props_externally: bool = False) -> str:
         codec = self.args.codec.lower()
         fps = int(self.args.fps) if int(self.args.fps) in (30, 60) else 60
         res = self.args.resolution.lower()
 
-        v_enc = build_video_encoder_spec(codec, fps)
+        v_enc = (
+            build_video_encoder_spec(codec, fps, force_software=True)
+            if level >= 3
+            else build_video_encoder_spec(codec, fps)
+        )
         enc_str = v_enc["full_str"]
         use_va_postproc = bool(v_enc.get("uses_va_postproc"))
         rate_elem = f"videorate drop-only=true max-rate={fps}"
@@ -88,12 +98,12 @@ class VideoRecorderApp:
             color_prop = ",colorimetry=bt709" if yuv_fmt == "I420" else ""
             video_pipeline = (
                 f"pipewiresrc fd={fd} path=\"{node_id}\" do-timestamp=true keepalive-time=1000 ! "
-                f"video/x-raw,pixel-aspect-ratio=1/1 ! videoconvert ! "
+                f"video/x-raw,pixel-aspect-ratio=1/1 ! videoconvert n-threads=0 ! "
                 f"video/x-raw,format={yuv_fmt}{color_prop},pixel-aspect-ratio=1/1 ! {rate_elem} ! "
                 f"{vqueue} ! {enc_str} ! queue ! mux."
             )
         else:
-            # Level 2: Fixate pixel-aspect-ratio=1/1 on BGRx BEFORE videocrop and vapostproc
+            # Level 2 / 3: Fixate pixel-aspect-ratio=1/1 on BGRx BEFORE videocrop and vapostproc
             # to prevent unfixated upstream PAR (e.g. 1/2147483647) overflowing gst_va_vpp_fixate_size.
             has_crop = False
             if self.args.mode == "selection" and self.args.crop:
@@ -106,8 +116,8 @@ class VideoRecorderApp:
             needs_scale = (self.args.mode == "window" or res != "native")
             if use_va_postproc:
                 bgrx_caps = "video/x-raw,format=BGRx,pixel-aspect-ratio=1/1"
-                prep = f"videoconvert ! {bgrx_caps} ! videocrop name=crop ! " if has_crop else f"videoconvert ! {bgrx_caps} ! "
-                scale_part = f"videoscale add-borders=true ! video/x-raw,format=BGRx{size_props},pixel-aspect-ratio=1/1 ! " if needs_scale else ""
+                prep = f"videoconvert n-threads=0 ! {bgrx_caps} ! videocrop name=crop ! " if has_crop else f"videoconvert n-threads=0 ! {bgrx_caps} ! "
+                scale_part = f"videoscale n-threads=0 add-borders=true ! video/x-raw,format=BGRx{size_props},pixel-aspect-ratio=1/1 ! " if needs_scale else ""
                 va_caps = "video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709"
                 video_pipeline = (
                     f"pipewiresrc fd={fd} path=\"{node_id}\" do-timestamp=true keepalive-time=1000 ! "
@@ -117,12 +127,12 @@ class VideoRecorderApp:
             else:
                 yuv_fmt = v_enc["yuv_format"]
                 color_prop = ",colorimetry=bt709" if yuv_fmt == "I420" else ""
-                prep = "videoconvert ! video/x-raw,format=BGRx,pixel-aspect-ratio=1/1 ! videocrop name=crop ! " if has_crop else "video/x-raw,pixel-aspect-ratio=1/1 ! "
-                scale_part = "videoscale add-borders=true ! " if needs_scale else ""
+                prep = "videoconvert n-threads=0 ! video/x-raw,format=BGRx,pixel-aspect-ratio=1/1 ! videocrop name=crop ! " if has_crop else "video/x-raw,pixel-aspect-ratio=1/1 ! "
+                scale_part = "videoscale n-threads=0 add-borders=true ! " if needs_scale else ""
                 raw_caps = f"video/x-raw,format={yuv_fmt}{color_prop}{size_props},pixel-aspect-ratio=1/1"
                 video_pipeline = (
                     f"pipewiresrc fd={fd} path=\"{node_id}\" do-timestamp=true keepalive-time=1000 ! "
-                    f"{prep}videoconvert ! {scale_part}{raw_caps} ! {rate_elem} ! "
+                    f"{prep}videoconvert n-threads=0 ! {scale_part}{raw_caps} ! {rate_elem} ! "
                     f"{vqueue} ! {enc_str} ! queue ! mux."
                 )
 
@@ -149,7 +159,7 @@ class VideoRecorderApp:
             audio_pipeline = (
                 f'pulsesrc device="@DEFAULT_SINK@.monitor" ! {q_audio} ! audioconvert ! audioresample ! {a_caps} ! queue ! mixer. '
                 f"pulsesrc name=micsrc {mic_dev} ! {q_audio} ! audioconvert ! audioresample ! {a_caps} ! queue ! mixer. "
-                f"audiomixer name=mixer ! audioconvert ! audioresample ! {a_caps} ! {a_enc_str} ! queue ! mux."
+                f"audiomixer name=mixer force-live=true ignore-inactive-pads=true ! audioconvert ! audioresample ! {a_caps} ! {a_enc_str} ! queue ! mux."
             )
 
         if set_props_externally:
@@ -179,7 +189,13 @@ class VideoRecorderApp:
             idx += 1
         self.tmp_mkv = os.path.join(recordings_dir, f".sadeem_tmp_{now_str}_{os.getpid()}.mkv")
 
-        # 1. Establish Portal Screencast Session
+        # 1. Register GLib unix signal handlers BEFORE Portal dialog so SIGINT/SIGTERM closes portal cleanly
+        self._signal_ids = [
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self._handle_signal),
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self._handle_signal),
+        ]
+
+        # 2. Establish Portal Screencast Session
         self.portal = ScreenCastPortalSession()
         cursor_mode = 2 if self.args.cursor else 1
         status, node_id, fd = self.portal.request_screencast(
@@ -187,34 +203,38 @@ class VideoRecorderApp:
             cursor_mode=cursor_mode
         )
 
-        if status == "canceled":
-            # Portal dialog dismissed by user: exit code 2
+        if self.stop_requested or status == "canceled":
+            # Portal dialog dismissed by user or canceled by signal: exit code 2
             self.portal.close()
             self.portal = None
+            self._remove_signal_handlers()
             return 2
         if status != "success" or node_id is None or fd < 0:
             print("[Recorder] Failed to obtain screencast portal session", file=sys.stderr)
             self.portal.close()
             self.portal = None
+            self._remove_signal_handlers()
             return 1
 
         self.node_id = node_id
         self.fd = fd
         self.loop = GLib.MainLoop()
 
-        # 2. Setup GStreamer pipeline (Level 1 zero-copy or Level 2)
+        # 3. Setup GStreamer pipeline (Level 1 zero-copy -> Level 2 raw HW -> Level 3 software)
         initial_level = 2 if (self.args.mode == "selection" and self.args.crop) else 1
-        if not self._setup_and_start_pipeline(initial_level):
-            if initial_level == 1 and not self._switch_to_level2():
-                self.portal.close()
-                return 1
-            elif initial_level != 1:
-                self.portal.close()
-                return 1
-
-        # 3. Register GLib unix signal handlers for clean SIGINT / SIGTERM stop
-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, self._handle_signal)
-        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, self._handle_signal)
+        started = self._setup_and_start_pipeline(initial_level)
+        if not started and initial_level == 1:
+            self._fallback_triggered = True
+            started = self._setup_and_start_pipeline(2)
+        if not started:
+            self._level3_triggered = True
+            started = self._setup_and_start_pipeline(3)
+        if not started:
+            self.portal.close()
+            self.portal = None
+            self._cleanup_empty_tmp_mkv()
+            self._remove_signal_handlers()
+            return 1
 
         self.is_running = True
         # Output status to listening captureUI
@@ -225,16 +245,45 @@ class VideoRecorderApp:
         except KeyboardInterrupt:
             self._do_stop()
 
+        self._remove_signal_handlers()
+
         # 5. Clean teardown and remuxing
         return self._finalize_recording()
 
-    def _teardown_pipeline(self):
+    def _remove_signal_handlers(self):
+        for sid in self._signal_ids:
+            try:
+                if GLib.MainContext.default().find_source_by_id(sid):
+                    GLib.source_remove(sid)
+            except Exception:
+                pass
+        self._signal_ids = []
+
+    def _cleanup_empty_tmp_mkv(self):
+        if self.tmp_mkv and os.path.isfile(self.tmp_mkv):
+            try:
+                if os.path.getsize(self.tmp_mkv) == 0:
+                    os.unlink(self.tmp_mkv)
+            except Exception:
+                pass
+
+    def _detach_bus_watch(self):
         if self._bus_watch_id:
             try:
                 GLib.source_remove(self._bus_watch_id)
             except Exception:
                 pass
             self._bus_watch_id = 0
+        self._active_bus = None
+
+    def _teardown_pipeline(self):
+        if self._force_quit_id:
+            try:
+                GLib.source_remove(self._force_quit_id)
+            except Exception:
+                pass
+            self._force_quit_id = 0
+        self._detach_bus_watch()
         if self.pipeline:
             try:
                 self.pipeline.set_state(Gst.State.NULL)
@@ -276,12 +325,19 @@ class VideoRecorderApp:
         self._teardown_pipeline()
         self.current_level = level
         self._got_video_frame = False
+        self._switching_level = False
         dup_fd = -1
         if self.fd >= 0:
             try:
                 dup_fd = os.dup(self.fd)
+                fcntl.fcntl(dup_fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
             except OSError as e:
                 print(f"[Recorder] Failed to duplicate PipeWire fd on Level {level}: {e}", file=sys.stderr)
+                if dup_fd >= 0:
+                    try:
+                        os.close(dup_fd)
+                    except OSError:
+                        pass
                 return False
         try:
             safe_mic = sanitize_gst_device_name(self.args.mic)
@@ -293,21 +349,21 @@ class VideoRecorderApp:
             ms = self.pipeline.get_by_name("micsrc")
             if ms and safe_mic:
                 ms.set_property("device", safe_mic)
+            self._attach_probes()
+            bus = self.pipeline.get_bus()
+            self._active_bus = bus
+            self._bus_watch_id = bus.add_watch(GLib.PRIORITY_DEFAULT, self._on_bus_message)
+            ret = self.pipeline.set_state(Gst.State.PLAYING)
         except Exception as e:
-            print(f"[Recorder] Pipeline parse error on Level {level}: {e}", file=sys.stderr)
-            if dup_fd >= 0:
+            print(f"[Recorder] Pipeline parse/start error on Level {level}: {e}", file=sys.stderr)
+            if self.pipeline is None and dup_fd >= 0:
                 try:
                     os.close(dup_fd)
                 except OSError:
                     pass
-            self.pipeline = None
+            self._teardown_pipeline()
             return False
 
-        self._attach_probes()
-        bus = self.pipeline.get_bus()
-        self._bus_watch_id = bus.add_watch(GLib.PRIORITY_DEFAULT, self._on_bus_message)
-
-        ret = self.pipeline.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
             print(f"[Recorder] Failed to start pipeline on Level {level}", file=sys.stderr)
             self._teardown_pipeline()
@@ -318,6 +374,16 @@ class VideoRecorderApp:
         self._fallback_triggered = True
         if self._setup_and_start_pipeline(2):
             return True
+        if not self._level3_triggered:
+            return self._switch_to_level3()
+        if self.loop and self.loop.is_running():
+            self.loop.quit()
+        return False
+
+    def _switch_to_level3(self) -> bool:
+        self._level3_triggered = True
+        if self._setup_and_start_pipeline(3):
+            return True
         if self.loop and self.loop.is_running():
             self.loop.quit()
         return False
@@ -327,10 +393,18 @@ class VideoRecorderApp:
             self._switch_to_level2()
         return GLib.SOURCE_REMOVE
 
+    def _switch_to_level3_idle(self):
+        if not self.stop_requested:
+            self._switch_to_level3()
+        return GLib.SOURCE_REMOVE
+
     def _handle_signal(self, *_args):
         if not self.stop_requested:
             self.stop_requested = True
-            GLib.idle_add(self._do_stop)
+            if self.portal and not self.is_running:
+                self.portal.cancel()
+            else:
+                GLib.idle_add(self._do_stop)
         return GLib.SOURCE_REMOVE
 
     def _do_stop(self):
@@ -339,20 +413,28 @@ class VideoRecorderApp:
             self.pipeline.send_event(Gst.Event.new_eos())
 
             # Await EOS for up to 4 seconds
-            GLib.timeout_add_seconds(4, self._force_quit)
+            self._force_quit_id = GLib.timeout_add_seconds(4, self._force_quit)
+        else:
+            self.is_running = False
+            self._force_quit()
         return GLib.SOURCE_REMOVE
 
     def _force_quit(self):
+        self._force_quit_id = 0
         if self.loop and self.loop.is_running():
             self.loop.quit()
         return GLib.SOURCE_REMOVE
 
     def _on_bus_message(self, bus, message):
+        if bus is not None and self._active_bus is not None and bus != self._active_bus:
+            return GLib.SOURCE_REMOVE
         t = message.type
         if t == Gst.MessageType.EOS:
             if self.loop and self.loop.is_running():
                 self.loop.quit()
         elif t == Gst.MessageType.ERROR:
+            if self._switching_level and not self._got_video_frame:
+                return GLib.SOURCE_REMOVE
             err, debug = message.parse_error()
             err_lower = f"{err} {debug or ''}".lower()
             is_recoverable_l1 = (
@@ -362,6 +444,7 @@ class VideoRecorderApp:
                 or "dmabuf" in err_lower
                 or "vamemory" in err_lower
                 or "vapostproc" in err_lower
+                or "va" in err_lower
                 or "allocation" in err_lower
                 or "internal data stream error" in err_lower
                 or "not-linked" in err_lower
@@ -369,6 +452,8 @@ class VideoRecorderApp:
                 or err.matches(Gst.CoreError.quark(), Gst.CoreError.NEGOTIATION)
                 or err.matches(Gst.StreamError.quark(), Gst.StreamError.FORMAT)
                 or err.matches(Gst.StreamError.quark(), Gst.StreamError.FAILED)
+                or err.matches(Gst.ResourceError.quark(), Gst.ResourceError.OPEN_WRITE)
+                or err.matches(Gst.ResourceError.quark(), Gst.ResourceError.FAILED)
             )
             if (
                 self.current_level == 1
@@ -378,27 +463,44 @@ class VideoRecorderApp:
                 and is_recoverable_l1
             ):
                 self._fallback_triggered = True
+                self._switching_level = True
+                self._detach_bus_watch()
                 print(
                     f"[Recorder] Level 1 DMABuf/pipeline error ({err}), falling back to Level 2...",
                     file=sys.stderr,
                 )
                 GLib.idle_add(self._switch_to_level2_idle)
-                return True
+                return GLib.SOURCE_REMOVE
+            if (
+                self.current_level <= 2
+                and not self._got_video_frame
+                and not self._level3_triggered
+                and not self.stop_requested
+                and is_recoverable_l1
+            ):
+                self._level3_triggered = True
+                self._switching_level = True
+                self._detach_bus_watch()
+                print(
+                    f"[Recorder] Level {self.current_level} encoder/pipeline error ({err}), falling back to Level 3 software encoder...",
+                    file=sys.stderr,
+                )
+                GLib.idle_add(self._switch_to_level3_idle)
+                return GLib.SOURCE_REMOVE
             print(f"[Recorder] GStreamer error: {err}, debug: {debug}", file=sys.stderr)
             if self.loop and self.loop.is_running():
                 self.loop.quit()
         return True
 
     def _finalize_recording(self) -> int:
-        if self.pipeline:
-            self.pipeline.set_state(Gst.State.NULL)
-            self.pipeline = None
+        self._teardown_pipeline()
 
         if self.portal:
             self.portal.close()
             self.portal = None
 
         if not os.path.isfile(self.tmp_mkv) or os.path.getsize(self.tmp_mkv) == 0:
+            self._cleanup_empty_tmp_mkv()
             print("[Recorder] Recording file is empty or missing", file=sys.stderr)
             return 1
 

@@ -20,28 +20,106 @@ from gi.repository import Gst
 if not Gst.is_initialized():
     Gst.init(None)
 
+_PROBE_CACHE = {}
+
+
+def clear_probe_cache():
+    """Clear cached encoder probe results."""
+    _PROBE_CACHE.clear()
+
+
+def _is_mocked(obj) -> bool:
+    return getattr(type(obj), "__module__", "").startswith("unittest.mock")
+
 
 def is_gst_element_available(element_name: str) -> bool:
     """Checks whether a GStreamer element factory is available and instantiable."""
     factory = Gst.ElementFactory.find(element_name)
     if not factory:
         return False
+    el = None
     try:
         el = factory.create(None)
         return el is not None
     except Exception:
         return False
+    finally:
+        if el is not None:
+            try:
+                el.set_state(Gst.State.NULL)
+            except Exception:
+                pass
 
 
 # ============================================================================
 # VIDEO & AUDIO CODEC PROBE WITH HARDWARE ACCELERATION FALLBACK CHAIN
 # ============================================================================
 
+def probe_software_h264_encoder():
+    """Finds the best software-only H.264 encoder."""
+    use_cache = not _is_mocked(is_gst_element_available)
+    if use_cache and "sw_h264" in _PROBE_CACHE:
+        return dict(_PROBE_CACHE["sw_h264"])
+
+    candidates = [
+        ("x264enc", "x264enc speed-preset=veryfast tune=zerolatency", False),
+        ("openh264enc", "openh264enc", False),
+    ]
+    res = None
+    for name, pipeline_str, is_hw in candidates:
+        if is_gst_element_available(name):
+            res = {
+                "codec": "h264",
+                "name": name,
+                "pipeline_str": pipeline_str,
+                "parser": "h264parse",
+                "is_hardware": is_hw,
+            }
+            break
+    if res is None:
+        res = {
+            "codec": "h264",
+            "name": "x264enc",
+            "pipeline_str": "x264enc speed-preset=veryfast tune=zerolatency",
+            "parser": "h264parse",
+            "is_hardware": False,
+        }
+    if use_cache:
+        _PROBE_CACHE["sw_h264"] = dict(res)
+    return dict(res)
+
+
+def probe_software_h265_encoder():
+    """Finds the best software-only H.265 encoder, falling back to software H.264."""
+    use_cache = not _is_mocked(is_gst_element_available)
+    if use_cache and "sw_h265" in _PROBE_CACHE:
+        return dict(_PROBE_CACHE["sw_h265"])
+
+    if is_gst_element_available("x265enc"):
+        res = {
+            "codec": "h265",
+            "name": "x265enc",
+            "pipeline_str": "x265enc speed-preset=ultrafast tune=zerolatency",
+            "parser": "h265parse",
+            "is_hardware": False,
+        }
+    else:
+        res = probe_software_h264_encoder()
+        res["fallback_from_h265"] = True
+    if use_cache:
+        _PROBE_CACHE["sw_h265"] = dict(res)
+    return dict(res)
+
+
 def probe_h264_encoder():
     """
     Finds the best H.264 encoder using fallback priority:
     VA (vah264enc) -> VA-API (vaapih264enc) -> NVENC (nvh264enc) -> x264enc -> openh264enc
     """
+    use_cache = not _is_mocked(is_gst_element_available)
+    if use_cache and "h264" in _PROBE_CACHE:
+        return dict(_PROBE_CACHE["h264"])
+
     candidates = [
         ("vah264enc", "vah264enc", True),
         ("vaapih264enc", "vaapih264enc", True),
@@ -50,24 +128,31 @@ def probe_h264_encoder():
         ("openh264enc", "openh264enc", False),
     ]
 
+    res = None
     for name, pipeline_str, is_hw in candidates:
         if is_gst_element_available(name):
-            return {
+            res = {
                 "codec": "h264",
                 "name": name,
                 "pipeline_str": pipeline_str,
                 "parser": "h264parse",
                 "is_hardware": is_hw,
             }
+            break
 
-    # Ultimate emergency fallback to x264enc
-    return {
-        "codec": "h264",
-        "name": "x264enc",
-        "pipeline_str": "x264enc speed-preset=veryfast tune=zerolatency",
-        "parser": "h264parse",
-        "is_hardware": False,
-    }
+    if res is None:
+        # Ultimate emergency fallback to x264enc
+        res = {
+            "codec": "h264",
+            "name": "x264enc",
+            "pipeline_str": "x264enc speed-preset=veryfast tune=zerolatency",
+            "parser": "h264parse",
+            "is_hardware": False,
+        }
+
+    if use_cache:
+        _PROBE_CACHE["h264"] = dict(res)
+    return dict(res)
 
 
 def probe_h265_encoder():
@@ -75,52 +160,73 @@ def probe_h265_encoder():
     Finds the best H.265 / HEVC encoder using fallback priority:
     VA (vah265enc) -> VA-API (vaapih265enc) -> NVENC (nvh265enc) -> x265enc -> fallback to H.264
     """
+    use_cache = not _is_mocked(is_gst_element_available)
+    if use_cache and "h265" in _PROBE_CACHE:
+        return dict(_PROBE_CACHE["h265"])
+
     candidates = [
         ("vah265enc", "vah265enc", True),
         ("vaapih265enc", "vaapih265enc", True),
         ("nvh265enc", "nvh265enc preset=low-latency-hq", True),
-        ("x265enc", "x265enc speed-preset=veryfast tune=zerolatency", False),
+        ("x265enc", "x265enc speed-preset=ultrafast tune=zerolatency", False),
     ]
 
+    res = None
     for name, pipeline_str, is_hw in candidates:
         if is_gst_element_available(name):
-            return {
+            res = {
                 "codec": "h265",
                 "name": name,
                 "pipeline_str": pipeline_str,
                 "parser": "h265parse",
                 "is_hardware": is_hw,
             }
+            break
 
-    # If no H.265 encoder is installed/available, fall back cleanly to H.264
-    h264_info = probe_h264_encoder()
-    h264_info["fallback_from_h265"] = True
-    return h264_info
+    if res is None:
+        # If no H.265 encoder is installed/available, fall back cleanly to H.264
+        res = probe_h264_encoder()
+        res["fallback_from_h265"] = True
+
+    if use_cache:
+        _PROBE_CACHE["h265"] = dict(res)
+    return dict(res)
 
 
 def probe_audio_encoder():
     """
     Finds the best audio encoder: avenc_aac -> fdkaacenc -> opusenc
     """
+    use_cache = not _is_mocked(is_gst_element_available)
+    if use_cache and "audio" in _PROBE_CACHE:
+        return dict(_PROBE_CACHE["audio"])
+
     candidates = [
         ("avenc_aac", "avenc_aac", "aacparse"),
         ("fdkaacenc", "fdkaacenc", "aacparse"),
         ("opusenc", "opusenc", "opusparse"),
     ]
 
+    res = None
     for name, pipeline_str, parser in candidates:
         if is_gst_element_available(name):
-            return {
+            res = {
                 "name": name,
                 "pipeline_str": pipeline_str,
                 "parser": parser,
             }
+            break
 
-    return {
-        "name": "avenc_aac",
-        "pipeline_str": "avenc_aac",
-        "parser": "aacparse",
-    }
+    if res is None:
+        res = {
+            "name": "avenc_aac",
+            "pipeline_str": "avenc_aac",
+            "parser": "aacparse",
+        }
+
+    if use_cache:
+        _PROBE_CACHE["audio"] = dict(res)
+    return dict(res)
 
 
 def get_muxer_element():

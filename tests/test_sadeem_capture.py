@@ -728,5 +728,248 @@ class TestPortalI18nAndSystemIntegration(unittest.TestCase):
         fake_portal_vr.close.assert_called_once()
 
 
+class TestPhase1CriticalAndPerformanceFixes(unittest.TestCase):
+    """Tests Phase 1 race fixes, Level 3 fallback, VA prop guards, n-threads=0, audiomixer, atomic portal state."""
+
+    def test_consecutive_level1_errors_switch_to_level2_without_abort(self):
+        from unittest.mock import patch
+
+        args = argparse.Namespace(
+            mode="screen", crop="", monitor="0", resolution="native",
+            fps="60", codec="h264", audio="none", mic="", cursor=True,
+        )
+        app = VideoRecorderApp(args)
+        app.current_level = 1
+        app._got_video_frame = False
+        app._fallback_triggered = False
+
+        class FakeLoop:
+            def __init__(self):
+                self.quit_called = False
+            def is_running(self):
+                return True
+            def quit(self):
+                self.quit_called = True
+
+        class FakeErr:
+            def matches(self, *_a):
+                return True
+            def __str__(self):
+                return "not-negotiated"
+
+        class FakeMsg:
+            type = recorder.Gst.MessageType.ERROR
+            def parse_error(self):
+                return FakeErr(), "Internal data stream error"
+
+        fake_bus = object()
+        app._active_bus = fake_bus
+        app._bus_watch_id = 123
+        app.loop = FakeLoop()
+
+        idle_cbs = []
+        with patch.object(recorder.GLib, "source_remove") as mock_rm, \
+             patch.object(recorder.GLib, "idle_add", side_effect=lambda fn, *a: idle_cbs.append(fn) or 1):
+            r1 = app._on_bus_message(fake_bus, FakeMsg())
+            # Simulate immediate 2nd ERROR from dying Level 1 pipeline before idle runs
+            r2 = app._on_bus_message(fake_bus, FakeMsg())
+            r3 = app._on_bus_message(None, FakeMsg())
+
+        self.assertEqual(r1, recorder.GLib.SOURCE_REMOVE)
+        self.assertEqual(r2, recorder.GLib.SOURCE_REMOVE)
+        self.assertEqual(r3, recorder.GLib.SOURCE_REMOVE)
+        mock_rm.assert_called_once_with(123)
+        self.assertEqual(idle_cbs, [app._switch_to_level2_idle])
+        self.assertFalse(app.loop.quit_called)
+
+        # Executing idle switches cleanly to Level 2
+        with patch.object(app, "_setup_and_start_pipeline", return_value=True) as mock_setup:
+            app._switch_to_level2_idle()
+        mock_setup.assert_called_once_with(2)
+
+        # Same consecutive-error race protection in capture.video_recorder.VideoRecorder
+        vr = video_recorder.VideoRecorder(mode="screen", resolution="native", codec="h264", output_path="/tmp/vr_race.mp4")
+        vr.is_recording = True
+        vr._current_level = 1
+        ended_msgs = []
+        vr.on_stream_ended = lambda err: ended_msgs.append(err)
+        vr_bus = type("FakeBus", (), {"disconnect": lambda *_a: None, "remove_signal_watch": lambda *_a: None})()
+        vr._bus = vr_bus
+        vr._bus_watch_id = 77
+        vr_idles = []
+        with patch.object(video_recorder.GLib, "idle_add", side_effect=lambda fn, *a: vr_idles.append(fn) or 1):
+            vr._on_bus_message(vr_bus, FakeMsg())
+            vr._on_bus_message(None, FakeMsg())
+        self.assertEqual(ended_msgs, [])
+        self.assertEqual(vr_idles, [vr._switch_to_level2_idle])
+
+    def test_level3_software_fallback_and_conditional_va_props(self):
+        from unittest.mock import MagicMock, patch
+
+        # 1. Level 3 forces software encoder even when VA/NV is installed
+        with patch("capture.media_probe.probe_h264_encoder", return_value={
+            "codec": "h264", "name": "vah264enc", "pipeline_str": "vah264enc",
+            "parser": "h264parse", "is_hardware": True,
+        }):
+            sw_spec = video_recorder.build_video_encoder_spec("h264", 60, force_software=True)
+        self.assertIn(sw_spec["name"], ("x264enc", "openh264enc"))
+        self.assertFalse(sw_spec["is_hardware"])
+        self.assertFalse(sw_spec["uses_va_postproc"])
+
+        # 2. Level 2 bus error triggers Level 3 software fallback in VideoRecorderApp
+        args = argparse.Namespace(
+            mode="selection", crop="10,10,320,240", monitor="0", resolution="native",
+            fps="60", codec="h264", audio="none", mic="", cursor=True,
+        )
+        app = VideoRecorderApp(args)
+        app.current_level = 2
+        app._got_video_frame = False
+        app.tmp_mkv = "/tmp/test_l3.mkv"
+
+        class FakeLoop:
+            quit_called = False
+            def is_running(self):
+                return True
+            def quit(self):
+                self.quit_called = True
+
+        class FakeErr:
+            def matches(self, *_a):
+                return True
+            def __str__(self):
+                return "vah264enc failed"
+
+        class FakeMsg:
+            type = recorder.Gst.MessageType.ERROR
+            def parse_error(self):
+                return FakeErr(), "VA encode unsupported"
+
+        app.loop = FakeLoop()
+        idle_cbs = []
+        with patch.object(recorder.GLib, "idle_add", side_effect=lambda fn, *a: idle_cbs.append(fn) or 1):
+            app._on_bus_message(None, FakeMsg())
+        self.assertEqual(idle_cbs, [app._switch_to_level3_idle])
+        self.assertFalse(app.loop.quit_called)
+
+        pipe_l3 = app.build_pipeline_str(42, 3, level=3)
+        self.assertNotIn("vah264enc", pipe_l3)
+        self.assertNotIn("vapostproc", pipe_l3)
+        self.assertNotIn("memory:DMABuf", pipe_l3)
+        self.assertIsNotNone(Gst.parse_launch(pipe_l3))
+
+        # 3. VA encoder without 'cqp' in conditional enum omits rate-control=cqp & qpi
+        fake_rc_enum = type("FakeEnum", (), {"__enum_values__": {2: type("E", (), {"value_nick": "cbr"})()}})
+        fake_el = MagicMock()
+        def find_prop(name):
+            if name == "b-frames":
+                return type("P", (), {"minimum": 0, "maximum": 0})()
+            if name == "target-usage":
+                return type("P", (), {"minimum": 1, "maximum": 4})()
+            if name == "rate-control":
+                return type("P", (), {"enum_class": fake_rc_enum})()
+            if name == "key-int-max":
+                return type("P", (), {"minimum": 0, "maximum": 1024})()
+            return None
+        fake_el.find_property.side_effect = find_prop
+        fake_factory = MagicMock()
+        fake_factory.create.return_value = fake_el
+        with patch.object(video_recorder.Gst.ElementFactory, "find", return_value=fake_factory):
+            props_str = video_recorder._build_va_encoder_props("vah264enc", 120)
+        self.assertNotIn("rate-control=cqp", props_str)
+        self.assertNotIn("qpi=", props_str)
+        self.assertIn("target-usage=4", props_str)
+        self.assertIn("key-int-max=120", props_str)
+
+    def test_performance_n_threads_audiomixer_and_do_stop_null_pipeline(self):
+        from unittest.mock import patch
+        from capture import media_probe
+
+        args = argparse.Namespace(
+            mode="selection", crop="10,10,400,300", monitor="0", resolution="1080p",
+            fps="60", codec="h264", audio="both", mic="alsa_input.test", cursor=True,
+        )
+        app = VideoRecorderApp(args)
+        app.tmp_mkv = "/tmp/test_perf.mkv"
+        pipe_str = app.build_pipeline_str(42, 3, level=3)
+        self.assertIn("videoconvert n-threads=0", pipe_str)
+        self.assertIn("videoscale n-threads=0 add-borders=true", pipe_str)
+        self.assertIn("audiomixer name=mixer force-live=true ignore-inactive-pads=true", pipe_str)
+        self.assertIsNotNone(Gst.parse_launch(pipe_str))
+
+        vr = video_recorder.VideoRecorder(
+            mode="selection", crop_box=(10, 10, 400, 300), resolution="1080p",
+            audio_mode="both", microphone_id="alsa_input.test", output_path="/tmp/vr_perf.mp4",
+        )
+        vr_pipe = vr._build_pipeline_string(42, 3, level=3)
+        self.assertIn("videoconvert n-threads=0", vr_pipe)
+        self.assertIn("videoscale n-threads=0 add-borders=true", vr_pipe)
+        self.assertIn("audiomixer name=mix force-live=true ignore-inactive-pads=true", vr_pipe)
+
+        # x265enc defaults to ultrafast for 60fps capture
+        with patch("capture.media_probe.is_gst_element_available", side_effect=lambda n: n == "x265enc"):
+            h265_sw = media_probe.probe_h265_encoder()
+        self.assertIn("speed-preset=ultrafast", h265_sw["pipeline_str"])
+
+        # _do_stop with pipeline=None safely quits loop without hanging
+        class FakeLoop:
+            quit_called = False
+            def is_running(self):
+                return True
+            def quit(self):
+                self.quit_called = True
+        app.pipeline = None
+        app.is_running = True
+        app.loop = FakeLoop()
+        app._do_stop()
+        self.assertTrue(app.loop.quit_called)
+        self.assertFalse(app.is_running)
+
+        # Empty tmp_mkv gets cleaned up on failed finalize
+        with tempfile.NamedTemporaryFile(suffix=".mkv", delete=False) as tf:
+            empty_mkv = tf.name
+        app.tmp_mkv = empty_mkv
+        self.assertEqual(app._finalize_recording(), 1)
+        self.assertFalse(os.path.exists(empty_mkv))
+
+    def test_portal_atomic_state_and_restore_token_saved_only_after_pw_fd(self):
+        from unittest.mock import patch
+        from capture import portal_screencast
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = os.path.join(tmp, "state.json")
+            with patch.object(portal_screencast, "CONFIG_DIR", tmp), \
+                 patch.object(portal_screencast, "STATE_FILE", state_file):
+                portal_screencast.save_state({"restore_tokens": {"screen": "old_tok"}})
+                self.assertEqual(os.listdir(tmp), ["state.json"])
+                self.assertEqual(portal_screencast.get_restore_token("screen"), "old_tok")
+
+                # When _open_pipewire_remote fails (-1), new restore_token MUST NOT be saved
+                sess = portal_screencast.ScreenCastPortalSession()
+                responses = [
+                    (0, {"session_handle": "/org/freedesktop/portal/desktop/session/1/s"}),
+                    (0, {}),
+                    (0, {"streams": [(42, {})], "restore_token": "bad_new_tok"}),
+                ]
+                with patch.object(sess, "_call_portal_sync_request", side_effect=responses), \
+                     patch.object(sess, "_open_pipewire_remote", return_value=-1), \
+                     patch.object(sess, "close") as mock_close:
+                    st, nid, fd = sess.request_screencast(mode="screen")
+                self.assertEqual((st, nid, fd), ("error", None, -1))
+                mock_close.assert_called_once()
+                self.assertEqual(portal_screencast.get_restore_token("screen"), "old_tok")
+
+                # When _open_pipewire_remote succeeds (fd >= 0), new restore_token IS saved
+                responses2 = [
+                    (0, {"session_handle": "/org/freedesktop/portal/desktop/session/1/s2"}),
+                    (0, {}),
+                    (0, {"streams": [(43, {})], "restore_token": "good_new_tok"}),
+                ]
+                with patch.object(sess, "_call_portal_sync_request", side_effect=responses2), \
+                     patch.object(sess, "_open_pipewire_remote", return_value=7):
+                    st2, nid2, fd2 = sess.request_screencast(mode="screen")
+                self.assertEqual((st2, nid2, fd2), ("success", 43, 7))
+                self.assertEqual(portal_screencast.get_restore_token("screen"), "good_new_tok")
+
+
 if __name__ == "__main__":
     unittest.main()

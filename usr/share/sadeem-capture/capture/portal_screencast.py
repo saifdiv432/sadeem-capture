@@ -7,11 +7,13 @@ for monitors, area selections, and individual windows.
 Manages persistent restore tokens in ~/.config/sadeem-capture/state.json.
 """
 
+import fcntl
 import json
 import os
 import random
 import string
 import sys
+import tempfile
 import time
 
 import gi
@@ -26,7 +28,7 @@ STATE_FILE = os.path.join(CONFIG_DIR, "state.json")
 def load_state():
     if os.path.isfile(STATE_FILE):
         try:
-            with open(STATE_FILE, "r") as f:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             pass
@@ -34,12 +36,22 @@ def load_state():
 
 
 def save_state(state):
+    tmp_path = None
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(STATE_FILE, "w") as f:
+        fd, tmp_path = tempfile.mkstemp(prefix=".state_", suffix=".tmp", dir=CONFIG_DIR)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, STATE_FILE)
+        tmp_path = None
     except Exception:
-        pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 def get_restore_token(mode: str) -> str:
@@ -77,6 +89,8 @@ class ScreenCastPortalSession:
         self.pipewire_fd = -1
         self.node_id = None
         self.mode = "screen"
+        self._active_loop = None
+        self._canceled_by_signal = False
 
     def request_screencast(self, mode="screen", cursor_mode=2, parent_window=""):
         """
@@ -188,14 +202,17 @@ class ScreenCastPortalSession:
         # streams is array of (uint32 node_id, a{sv} stream_properties)
         self.node_id = streams[0][0]
 
-        # Save new restore_token if provided (never for window mode)
+        # 4. OpenPipeWireRemote BEFORE persisting restore_token
+        self.pipewire_fd = self._open_pipewire_remote()
+        if self.pipewire_fd < 0:
+            self.close()
+            return "error", None, -1
+
+        # Save new restore_token only after PipeWire FD succeeded (never for window mode)
         if mode != "window":
             new_token = start_results.get("restore_token")
             if new_token:
                 set_restore_token(mode, new_token)
-
-        # 4. OpenPipeWireRemote
-        self.pipewire_fd = self._open_pipewire_remote()
 
         return "success", self.node_id, self.pipewire_fd
 
@@ -218,7 +235,12 @@ class ScreenCastPortalSession:
                 idx = res.unpack()[0] if res else 0
                 raw_fd = fd_list.get(idx)
                 if raw_fd >= 0:
-                    return os.dup(raw_fd)
+                    dup_fd = os.dup(raw_fd)
+                    try:
+                        fcntl.fcntl(dup_fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
+                    except OSError:
+                        pass
+                    return dup_fd
         except Exception as e:
             print(f"[Portal] OpenPipeWireRemote error: {e}", file=sys.stderr)
         return -1
@@ -289,20 +311,32 @@ class ScreenCastPortalSession:
                     loop.quit()
                 return GLib.SOURCE_REMOVE
 
-            if not completed:
+            if not completed and not self._canceled_by_signal:
                 timeout_id = GLib.timeout_add(timeout_ms, on_timeout)
+                self._active_loop = loop
                 loop.run()
         except Exception as exc:
             print(f"[Portal] Call {method_name} failed: {exc}", file=sys.stderr)
             return None
         finally:
+            if self._active_loop is loop:
+                self._active_loop = None
             if timeout_id:
                 GLib.source_remove(timeout_id)
                 timeout_id = 0
             if sub_id:
                 self.bus.signal_unsubscribe(sub_id)
 
+        if self._canceled_by_signal and not response_data:
+            return (1, {})
         return response_data[0] if response_data else None
+
+    def cancel(self):
+        """Cancel an in-flight portal request and close the session safely."""
+        self._canceled_by_signal = True
+        if self._active_loop and self._active_loop.is_running():
+            self._active_loop.quit()
+        self.close()
 
     def close(self):
         """Closes the ScreenCast session."""

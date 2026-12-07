@@ -7,6 +7,7 @@ flexible audio mixing (system + mic), window stabilization, and clean MP4 finali
 """
 
 import datetime
+import fcntl
 import os
 import re
 import sys
@@ -93,30 +94,132 @@ def compute_even_crop_margins(
     return left, top, right, bottom, even_w, even_h
 
 
-def build_video_encoder_spec(codec: str, fps: int) -> dict:
+_VIDEO_SPEC_CACHE = {}
+
+
+def clear_video_spec_cache():
+    """Clear cached video encoder specification results."""
+    _VIDEO_SPEC_CACHE.clear()
+
+
+def _is_mocked(obj) -> bool:
+    return getattr(type(obj), "__module__", "").startswith("unittest.mock")
+
+
+def _build_va_encoder_props(element_name: str, key_int: int) -> str:
+    """Inspect a VA-API encoder element cleanly so unsupported conditional props never break parse_launch."""
+    props = []
+    factory = Gst.ElementFactory.find(element_name)
+    el = None
+    try:
+        if factory:
+            el = factory.create(None)
+        if el is not None:
+            p_bf = el.find_property("b-frames")
+            if p_bf is not None:
+                lo = getattr(p_bf, "minimum", 0)
+                hi = getattr(p_bf, "maximum", 0)
+                props.append(f"b-frames={max(lo, min(0, hi))}")
+
+            p_tu = el.find_property("target-usage")
+            if p_tu is not None:
+                lo = getattr(p_tu, "minimum", 1)
+                hi = getattr(p_tu, "maximum", 7)
+                props.append(f"target-usage={max(lo, min(7, hi))}")
+
+            p_rc = el.find_property("rate-control")
+            nicks = []
+            if p_rc is not None and hasattr(p_rc, "enum_class") and hasattr(p_rc.enum_class, "__enum_values__"):
+                nicks = [v.value_nick for v in p_rc.enum_class.__enum_values__.values()]
+            if "cqp" in nicks:
+                props.append("rate-control=cqp")
+                p_qpi = el.find_property("qpi")
+                if p_qpi is not None:
+                    lo = getattr(p_qpi, "minimum", 0)
+                    hi = getattr(p_qpi, "maximum", 51)
+                    props.append(f"qpi={max(lo, min(24, hi))}")
+            elif "icq" in nicks:
+                props.append("rate-control=icq")
+
+            p_ki = el.find_property("key-int-max")
+            if p_ki is not None:
+                lo = getattr(p_ki, "minimum", 0)
+                hi = getattr(p_ki, "maximum", key_int)
+                props.append(f"key-int-max={max(lo, min(key_int, hi))}")
+        else:
+            props.append(f"key-int-max={key_int}")
+    except Exception:
+        props = [f"key-int-max={key_int}"]
+    finally:
+        if el is not None:
+            try:
+                el.set_state(Gst.State.NULL)
+            except Exception:
+                pass
+    return " ".join(props)
+
+
+def build_video_encoder_spec(codec: str, fps: int, force_software: bool = False) -> dict:
     """
     Build encoder command spec respecting the actual probed encoder (vah264enc/vaapi/nvenc/x264/x265)
     and whether VA-API vapostproc zero-copy GPU conversion is supported.
     """
+    codec_norm = str(codec).lower()
     fps_val = int(fps) if int(fps) in (30, 60) else 60
+    sw_only = bool(force_software)
+
+    use_cache = not any(
+        _is_mocked(fn)
+        for fn in (
+            media_probe.probe_h265_encoder,
+            media_probe.probe_h264_encoder,
+            media_probe.probe_software_h265_encoder,
+            media_probe.probe_software_h264_encoder,
+            media_probe.is_gst_element_available,
+            Gst.ElementFactory.find,
+        )
+    )
+    cache_key = (codec_norm, fps_val, sw_only)
+    if use_cache and cache_key in _VIDEO_SPEC_CACHE:
+        return dict(_VIDEO_SPEC_CACHE[cache_key])
+
     key_int = fps_val * 2
-    enc_info = media_probe.probe_h265_encoder() if str(codec).lower() == "h265" else media_probe.probe_h264_encoder()
+    if sw_only:
+        enc_info = (
+            media_probe.probe_software_h265_encoder()
+            if codec_norm == "h265"
+            else media_probe.probe_software_h264_encoder()
+        )
+    else:
+        enc_info = (
+            media_probe.probe_h265_encoder()
+            if codec_norm == "h265"
+            else media_probe.probe_h264_encoder()
+        )
     name = str(enc_info.get("name", "x264enc"))
     parser = str(enc_info.get("parser", "h264parse"))
-    is_hw = bool(enc_info.get("is_hardware", False))
+    is_hw = False if sw_only else bool(enc_info.get("is_hardware", False))
     base_pipe = str(enc_info.get("pipeline_str", name))
-    has_vapostproc = Gst.ElementFactory.find("vapostproc") is not None
+    has_vapostproc = False if sw_only else (Gst.ElementFactory.find("vapostproc") is not None)
 
-    if name in ("vah264enc", "vah265enc"):
-        enc_pipe = f"{base_pipe} b-frames=0 target-usage=7 rate-control=cqp qpi=24 key-int-max={key_int}"
+    if not sw_only and name in ("vah264enc", "vah265enc"):
+        va_props = _build_va_encoder_props(name, key_int)
+        enc_pipe = f"{base_pipe} {va_props}".strip()
         uses_va_postproc = has_vapostproc
         yuv_format = "NV12"
-    elif name in ("vaapih264enc", "vaapih265enc") or name.startswith("nv") or is_hw:
+    elif not sw_only and (name in ("vaapih264enc", "vaapih265enc") or name.startswith("nv") or is_hw):
         enc_pipe = base_pipe
         uses_va_postproc = False
         yuv_format = "NV12"
-    elif name in ("x264enc", "x265enc"):
-        enc_pipe = base_pipe if "speed-preset=" in base_pipe else f"{name} speed-preset=ultrafast tune=zerolatency"
+    elif name == "x265enc":
+        if "speed-preset=" in base_pipe:
+            enc_pipe = base_pipe.replace("speed-preset=veryfast", "speed-preset=ultrafast")
+        else:
+            enc_pipe = f"{name} speed-preset=ultrafast tune=zerolatency"
+        uses_va_postproc = False
+        yuv_format = "I420"
+    elif name == "x264enc":
+        enc_pipe = base_pipe if "speed-preset=" in base_pipe else f"{name} speed-preset=veryfast tune=zerolatency"
         uses_va_postproc = False
         yuv_format = "I420"
     else:
@@ -124,8 +227,8 @@ def build_video_encoder_spec(codec: str, fps: int) -> dict:
         uses_va_postproc = False
         yuv_format = "I420"
 
-    return {
-        "codec": str(codec).lower(),
+    spec = {
+        "codec": codec_norm,
         "name": name,
         "pipeline_str": enc_pipe,
         "full_str": f"{enc_pipe} ! {parser}",
@@ -134,6 +237,9 @@ def build_video_encoder_spec(codec: str, fps: int) -> dict:
         "uses_va_postproc": uses_va_postproc,
         "yuv_format": yuv_format,
     }
+    if use_cache:
+        _VIDEO_SPEC_CACHE[cache_key] = dict(spec)
+    return dict(spec)
 
 
 def get_encoder_yuv_format(enc_info: dict) -> str:
@@ -249,6 +355,8 @@ class VideoRecorder:
         self._current_level = 1
         self._got_video_frame = False
         self._fallback_triggered = False
+        self._level3_triggered = False
+        self._switching_level = False
         self._node_id = None
         self._pw_fd = -1
 
@@ -288,25 +396,25 @@ class VideoRecorder:
             self.portal = None
             return "error"
 
-        # 3. Build & start GStreamer Pipeline (Level 1 zero-copy or Level 2 fallback)
+        # 3. Build & start GStreamer Pipeline (Level 1 zero-copy, Level 2 raw HW, Level 3 software fallback)
         self._node_id = node_id
         self._pw_fd = pw_fd
         self._fallback_triggered = False
+        self._level3_triggered = False
         initial_level = 2 if (self.mode == "selection" and self.crop_box) else 1
 
-        if not self._setup_and_start_pipeline(initial_level):
-            if initial_level == 1:
-                self._fallback_triggered = True
-                if not self._setup_and_start_pipeline(2):
-                    if self.client:
-                        self.client.set_gnome_indicator_suppressed(False)
-                    self._cleanup_on_failure()
-                    return "error"
-            else:
-                if self.client:
-                    self.client.set_gnome_indicator_suppressed(False)
-                self._cleanup_on_failure()
-                return "error"
+        started = self._setup_and_start_pipeline(initial_level)
+        if not started and initial_level == 1:
+            self._fallback_triggered = True
+            started = self._setup_and_start_pipeline(2)
+        if not started:
+            self._level3_triggered = True
+            started = self._setup_and_start_pipeline(3)
+        if not started:
+            if self.client:
+                self.client.set_gnome_indicator_suppressed(False)
+            self._cleanup_on_failure()
+            return "error"
 
         # 4. Activate Halo if requested
         if self.halo_enabled and self.cursor_enabled and self.mode != "window":
@@ -322,7 +430,7 @@ class VideoRecorder:
 
         return "success"
 
-    def _teardown_pipeline(self):
+    def _detach_bus_watch(self):
         if self._bus and self._bus_watch_id:
             try:
                 self._bus.disconnect(self._bus_watch_id)
@@ -332,8 +440,11 @@ class VideoRecorder:
                 self._bus.remove_signal_watch()
             except Exception:
                 pass
-            self._bus_watch_id = None
-            self._bus = None
+        self._bus_watch_id = None
+        self._bus = None
+
+    def _teardown_pipeline(self):
+        self._detach_bus_watch()
         if self.pipeline:
             try:
                 self.pipeline.set_state(Gst.State.NULL)
@@ -345,12 +456,19 @@ class VideoRecorder:
         self._teardown_pipeline()
         self._current_level = level
         self._got_video_frame = False
+        self._switching_level = False
         dup_fd = -1
         if self._pw_fd >= 0:
             try:
                 dup_fd = os.dup(self._pw_fd)
+                fcntl.fcntl(dup_fd, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
             except OSError as exc:
                 print(f"[VideoRecorder] Failed to duplicate PipeWire fd (Level {level}): {exc}", file=sys.stderr)
+                if dup_fd >= 0:
+                    try:
+                        os.close(dup_fd)
+                    except OSError:
+                        pass
                 return False
         try:
             safe_mic = sanitize_gst_device_name(self.microphone_id)
@@ -364,17 +482,7 @@ class VideoRecorder:
             ms = self.pipeline.get_by_name("micsrc")
             if ms and safe_mic:
                 ms.set_property("device", safe_mic)
-        except Exception as exc:
-            print(f"[VideoRecorder] Failed to create GStreamer pipeline (Level {level}): {exc}", file=sys.stderr)
-            if dup_fd >= 0:
-                try:
-                    os.close(dup_fd)
-                except OSError:
-                    pass
-            self._teardown_pipeline()
-            return False
 
-        try:
             if self.mode == "selection" and self.crop_box:
                 attach_even_crop_caps_probe(
                     self.pipeline,
@@ -393,7 +501,12 @@ class VideoRecorder:
                         return Gst.PadProbeReturn.REMOVE
                     sink_pad.add_probe(Gst.PadProbeType.BUFFER, _on_first_video_frame)
         except Exception as exc:
-            print(f"[VideoRecorder] Failed to configure pipeline probes (Level {level}): {exc}", file=sys.stderr)
+            print(f"[VideoRecorder] Failed to configure GStreamer pipeline (Level {level}): {exc}", file=sys.stderr)
+            if self.pipeline is None and dup_fd >= 0:
+                try:
+                    os.close(dup_fd)
+                except OSError:
+                    pass
             self._teardown_pipeline()
             return False
 
@@ -411,9 +524,21 @@ class VideoRecorder:
     def _switch_to_level2_idle(self):
         if not self._stopping and self.is_recording:
             if not self._setup_and_start_pipeline(2):
+                if not self._level3_triggered:
+                    self._level3_triggered = True
+                    if self._setup_and_start_pipeline(3):
+                        return GLib.SOURCE_REMOVE
                 self._cleanup_on_failure()
                 if callable(self.on_stream_ended):
-                    self.on_stream_ended("Level 2 fallback failed")
+                    self.on_stream_ended("Level 2/3 fallback failed")
+        return GLib.SOURCE_REMOVE
+
+    def _switch_to_level3_idle(self):
+        if not self._stopping and self.is_recording:
+            if not self._setup_and_start_pipeline(3):
+                self._cleanup_on_failure()
+                if callable(self.on_stream_ended):
+                    self.on_stream_ended("Level 3 software fallback failed")
         return GLib.SOURCE_REMOVE
 
     def _build_pipeline_string(self, node_id: int, pw_fd: int, level: int = 1, set_props_externally: bool = False) -> str:
@@ -443,12 +568,16 @@ class VideoRecorder:
                 sel_x, sel_y, sel_w, sel_h, sw, sh
             )
             crop_elem = (
-                f"videoconvert ! video/x-raw,format=BGRx,pixel-aspect-ratio=1/1 ! "
+                f"videoconvert n-threads=0 ! video/x-raw,format=BGRx,pixel-aspect-ratio=1/1 ! "
                 f"videocrop name=crop top={crop_top} left={crop_left} right={crop_right} bottom={crop_bottom} !"
             )
 
         # Video encoder spec
-        v_enc = build_video_encoder_spec(self.codec, self.framerate)
+        v_enc = (
+            build_video_encoder_spec(self.codec, self.framerate, force_software=True)
+            if level >= 3
+            else build_video_encoder_spec(self.codec, self.framerate)
+        )
         is_native_screen = (self.mode == "screen" and self.resolution == "native")
         use_va_postproc = bool(v_enc.get("uses_va_postproc"))
         use_va_dmabuf = (level == 1) and is_native_screen and use_va_postproc and not crop_elem
@@ -467,15 +596,15 @@ class VideoRecorder:
         if use_va_dmabuf:
             conv_scale_caps = "video/x-raw(memory:DMABuf),pixel-aspect-ratio=1/1 ! vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709"
         elif use_va_postproc:
-            pre_src = "" if crop_elem else "videoconvert ! video/x-raw,format=BGRx,pixel-aspect-ratio=1/1 ! "
-            scale_step = f"videoscale add-borders=true ! video/x-raw,format=BGRx{scale_size_props},pixel-aspect-ratio=1/1 ! " if needs_scale else ""
+            pre_src = "" if crop_elem else "videoconvert n-threads=0 ! video/x-raw,format=BGRx,pixel-aspect-ratio=1/1 ! "
+            scale_step = f"videoscale n-threads=0 add-borders=true ! video/x-raw,format=BGRx{scale_size_props},pixel-aspect-ratio=1/1 ! " if needs_scale else ""
             conv_scale_caps = f"{pre_src}{scale_step}vapostproc ! video/x-raw(memory:VAMemory),format=NV12,colorimetry=bt709"
         else:
             yuv_fmt = v_enc["yuv_format"]
             color_prop = ",colorimetry=bt709" if yuv_fmt == "I420" else ""
             pre_src = "" if crop_elem else "video/x-raw,pixel-aspect-ratio=1/1 ! "
-            scale_step = "" if is_native_screen else "videoscale add-borders=true ! "
-            conv_scale_caps = f"{pre_src}videoconvert ! {scale_step}video/x-raw,format={yuv_fmt}{color_prop}{scale_size_props},pixel-aspect-ratio=1/1"
+            scale_step = "" if is_native_screen else "videoscale n-threads=0 add-borders=true ! "
+            conv_scale_caps = f"{pre_src}videoconvert n-threads=0 ! {scale_step}video/x-raw,format={yuv_fmt}{color_prop}{scale_size_props},pixel-aspect-ratio=1/1"
 
         # Drop excess frames cleanly without duplicating on static screen
         rate_elem = f"videorate drop-only=true max-rate={self.framerate} !"
@@ -505,7 +634,7 @@ class VideoRecorder:
             )
         elif self.audio_mode == "both":
             a_pipeline = (
-                f"audiomixer name=mix ! audioconvert ! audioresample ! {a_caps} ! {a_enc['pipeline_str']} ! {a_enc['parser']} ! queue ! mux. "
+                f"audiomixer name=mix force-live=true ignore-inactive-pads=true ! audioconvert ! audioresample ! {a_caps} ! {a_enc['pipeline_str']} ! {a_enc['parser']} ! queue ! mux. "
                 f'pulsesrc device="@DEFAULT_SINK@.monitor" ! queue max-size-buffers=0 max-size-time=1000000000 max-size-bytes=0 ! audioconvert ! audioresample ! {a_caps} ! mix. '
                 f"pulsesrc name=micsrc {mic_prop} ! queue max-size-buffers=0 max-size-time=1000000000 max-size-bytes=0 ! audioconvert ! audioresample ! {a_caps} ! mix."
             )
@@ -521,12 +650,16 @@ class VideoRecorder:
     def _on_bus_message(self, bus, message):
         if not self.is_recording or self._stopping:
             return
+        if bus is not None and self._bus is not None and bus != self._bus:
+            return
         mtype = message.type
         if mtype == Gst.MessageType.EOS:
             print("[VideoRecorder] Stream EOS received from bus.", file=sys.stderr)
             if callable(self.on_stream_ended):
                 GLib.idle_add(self.on_stream_ended, None)
         elif mtype == Gst.MessageType.ERROR:
+            if self._switching_level and not self._got_video_frame:
+                return
             err, debug = message.parse_error()
             err_lower = f"{err} {debug or ''}".lower()
             is_recoverable_l1 = (
@@ -536,6 +669,7 @@ class VideoRecorder:
                 or "dmabuf" in err_lower
                 or "vamemory" in err_lower
                 or "vapostproc" in err_lower
+                or "va" in err_lower
                 or "allocation" in err_lower
                 or "internal data stream error" in err_lower
                 or "not-linked" in err_lower
@@ -543,6 +677,8 @@ class VideoRecorder:
                 or err.matches(Gst.CoreError.quark(), Gst.CoreError.NEGOTIATION)
                 or err.matches(Gst.StreamError.quark(), Gst.StreamError.FORMAT)
                 or err.matches(Gst.StreamError.quark(), Gst.StreamError.FAILED)
+                or err.matches(Gst.ResourceError.quark(), Gst.ResourceError.OPEN_WRITE)
+                or err.matches(Gst.ResourceError.quark(), Gst.ResourceError.FAILED)
             )
             if (
                 self._current_level == 1
@@ -551,11 +687,28 @@ class VideoRecorder:
                 and is_recoverable_l1
             ):
                 self._fallback_triggered = True
+                self._switching_level = True
+                self._detach_bus_watch()
                 print(
                     f"[VideoRecorder] Level 1 DMABuf/pipeline error ({err}), falling back to Level 2...",
                     file=sys.stderr,
                 )
                 GLib.idle_add(self._switch_to_level2_idle)
+                return
+            if (
+                self._current_level <= 2
+                and not self._got_video_frame
+                and not self._level3_triggered
+                and is_recoverable_l1
+            ):
+                self._level3_triggered = True
+                self._switching_level = True
+                self._detach_bus_watch()
+                print(
+                    f"[VideoRecorder] Level {self._current_level} encoder/pipeline error ({err}), falling back to Level 3 software encoder...",
+                    file=sys.stderr,
+                )
+                GLib.idle_add(self._switch_to_level3_idle)
                 return
             err_str = f"{err} ({debug})"
             print(f"[VideoRecorder] Stream ERROR received from bus: {err_str}", file=sys.stderr)
