@@ -92,7 +92,7 @@ class ScreenCastPortalSession:
         self._active_loop = None
         self._canceled_by_signal = False
 
-    def request_screencast(self, mode="screen", cursor_mode=2, parent_window=""):
+    def request_screencast(self, mode="screen", cursor_mode=2, parent_window="", monitor=None):
         """
         Requests a ScreenCast session via org.freedesktop.portal.ScreenCast.
         mode: "screen", "selection", or "window"
@@ -100,6 +100,8 @@ class ScreenCastPortalSession:
         Returns: (status: str, node_id: int, fd: int) where status is "success", "canceled", or "error".
         """
         self.mode = mode
+        mon_tag = str(monitor).strip() if monitor is not None else ""
+        token_key = f"{mode}_mon_{mon_tag}" if (mode != "window" and mon_tag != "") else mode
         sender = self.bus.get_unique_name().replace(".", "_").lstrip(":")
 
         # 1. CreateSession
@@ -146,8 +148,8 @@ class ScreenCastPortalSession:
         if mode == "window":
             clear_restore_token("window")
         else:
-            # Check existing restore_token for screen / selection
-            saved_token = get_restore_token(mode)
+            # Scope restore_token per monitor so Monitor 2 never reuses Monitor 1's portal stream
+            saved_token = get_restore_token(token_key)
             if saved_token:
                 select_opts["restore_token"] = GLib.Variant("s", saved_token)
 
@@ -212,7 +214,7 @@ class ScreenCastPortalSession:
         if mode != "window":
             new_token = start_results.get("restore_token")
             if new_token:
-                set_restore_token(mode, new_token)
+                set_restore_token(token_key, new_token)
 
         return "success", self.node_id, self.pipewire_fd
 

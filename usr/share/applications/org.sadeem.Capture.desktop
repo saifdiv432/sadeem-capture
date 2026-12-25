@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Sadeem Capture
+Name[ar]=التقاط سديم
+Comment=Take screenshots and record your Wayland screen
+Comment[ar]=التقاط صور الشاشة وتسجيل الفيديو والصوت
+Exec=/usr/bin/sadeem-capture
+Icon=org.sadeem.Capture
+Terminal=false
+Categories=Utility;GTK;
+Keywords=screenshot;screen;record;capture;video;لقطة;شاشة;تصوير;تسجيل;
+StartupNotify=false

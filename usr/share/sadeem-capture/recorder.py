@@ -200,7 +200,8 @@ class VideoRecorderApp:
         cursor_mode = 2 if self.args.cursor else 1
         status, node_id, fd = self.portal.request_screencast(
             mode=self.args.mode,
-            cursor_mode=cursor_mode
+            cursor_mode=cursor_mode,
+            monitor=self.args.monitor,
         )
 
         if self.stop_requested or status == "canceled":

@@ -1,5 +1,5 @@
 Name:           sadeem-capture
-Version:        %{?pkg_version}%{!?pkg_version:1.0.2}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.3}
 Release:        1
 Summary:        Sadeem Capture — PipeWire & GStreamer DMA-BUF Screen Recorder and Capture Client
 License:        GPL-3.0-or-later
@@ -17,8 +17,8 @@ Requires:       gstreamer1-plugins-bad-free
 Requires:       pipewire-gstreamer
 Requires:       wl-clipboard
 Requires:       hicolor-icon-theme
-Recommends:     (ffmpeg or ffmpeg-free)
-Recommends:     gstreamer1-plugin-libav
+Requires:       (ffmpeg or ffmpeg-free)
+Requires:       gstreamer1-plugin-libav
 Recommends:     pulseaudio-utils
 Recommends:     sadeem-gallery
 
@@ -36,6 +36,7 @@ FFmpeg remuxing, and safe D-Bus/Wayland fallbacks across GNOME and KDE Plasma.
 
 %install
 install -D -m 0755 usr/bin/sadeem-capture %{buildroot}%{_bindir}/sadeem-capture
+install -D -m 0644 usr/share/applications/org.sadeem.Capture.desktop %{buildroot}%{_datadir}/applications/org.sadeem.Capture.desktop
 install -D -m 0644 usr/share/icons/hicolor/scalable/apps/org.sadeem.Capture.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/org.sadeem.Capture.svg
 ln -sfn org.sadeem.Capture.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/sadeem-capture.svg
 install -d -m 0755 %{buildroot}%{_datadir}/sadeem-capture/capture
@@ -48,6 +49,7 @@ install -m 0644 usr/share/sadeem-capture/capture/*.py %{buildroot}%{_datadir}/sa
 %license LICENSE
 %doc README.md
 %attr(0755,root,root) %{_bindir}/sadeem-capture
+%{_datadir}/applications/org.sadeem.Capture.desktop
 %{_datadir}/icons/hicolor/scalable/apps/org.sadeem.Capture.svg
 %{_datadir}/icons/hicolor/scalable/apps/sadeem-capture.svg
 %dir %{_datadir}/sadeem-capture

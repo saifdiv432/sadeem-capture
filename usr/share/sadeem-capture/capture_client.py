@@ -323,6 +323,77 @@ class CaptureClient:
             except Exception as e:
                 print(f"[CaptureClient] GnomeScreenshot.ScreenshotWindow failed: {e}", file=sys.stderr)
 
+        return self._capture_via_portal(file_path, interactive=True)
+
+    def _capture_via_portal(self, file_path: str, interactive: bool = True) -> bool:
+        """Desktop-agnostic Wayland fallback via org.freedesktop.portal.Screenshot (GNOME & KDE)."""
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            sender = bus.get_unique_name().lstrip(":").replace(".", "_")
+            import random
+            import shutil
+            import string
+            token = "sadeem_shot_" + "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
+            req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+            loop = GLib.MainLoop()
+            result_box = {"ok": False, "uri": ""}
+
+            def _on_response(_conn, _sender, _path, _iface, _sig, params):
+                try:
+                    code, results = params.unpack()
+                    if code == 0 and isinstance(results, dict) and results.get("uri"):
+                        result_box["ok"] = True
+                        result_box["uri"] = str(results["uri"])
+                finally:
+                    if loop.is_running():
+                        loop.quit()
+
+            sub_id = bus.signal_subscribe(
+                "org.freedesktop.portal.Desktop",
+                "org.freedesktop.portal.Request",
+                "Response",
+                req_path,
+                None,
+                Gio.DBusSignalFlags.NO_MATCH_RULE,
+                _on_response,
+            )
+            tid = GLib.timeout_add_seconds(60, lambda: (loop.quit(), False)[1])
+            try:
+                opts = {
+                    "handle_token": GLib.Variant("s", token),
+                    "interactive": GLib.Variant("b", bool(interactive)),
+                }
+                bus.call_sync(
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.Screenshot",
+                    "Screenshot",
+                    GLib.Variant("(sa{sv})", ("", opts)),
+                    GLib.VariantType("(o)"),
+                    Gio.DBusCallFlags.NONE,
+                    5000,
+                    None,
+                )
+                loop.run()
+            finally:
+                try:
+                    GLib.source_remove(tid)
+                except Exception:
+                    pass
+                try:
+                    bus.signal_unsubscribe(sub_id)
+                except Exception:
+                    pass
+
+            if result_box["ok"] and result_box["uri"]:
+                src_file = Gio.File.new_for_uri(result_box["uri"])
+                src_path = src_file.get_path()
+                if src_path and os.path.isfile(src_path):
+                    os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
+                    shutil.copy2(src_path, file_path)
+                    return os.path.isfile(file_path) and os.path.getsize(file_path) > 0
+        except Exception as e:
+            print(f"[CaptureClient] Portal Screenshot fallback failed: {e}", file=sys.stderr)
         return False
 
 

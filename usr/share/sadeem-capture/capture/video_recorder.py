@@ -499,14 +499,26 @@ class VideoRecorder:
                 ms.set_property("device", safe_mic)
 
             if self.mode == "selection" and self.crop_box:
-                attach_even_crop_caps_probe(
-                    self.pipeline,
-                    "crop",
-                    int(self.crop_box[0] * self.scale_factor),
-                    int(self.crop_box[1] * self.scale_factor),
-                    int(self.crop_box[2] * self.scale_factor),
-                    int(self.crop_box[3] * self.scale_factor),
-                )
+                if self.screen_size and len(self.screen_size) == 2 and self.screen_size[0] > 0 and self.screen_size[1] > 0:
+                    attach_even_crop_caps_probe(
+                        self.pipeline,
+                        "crop",
+                        int(self.crop_box[0]),
+                        int(self.crop_box[1]),
+                        int(self.crop_box[2]),
+                        int(self.crop_box[3]),
+                        logical_w=int(self.screen_size[0]),
+                        logical_h=int(self.screen_size[1]),
+                    )
+                else:
+                    attach_even_crop_caps_probe(
+                        self.pipeline,
+                        "crop",
+                        int(self.crop_box[0] * self.scale_factor),
+                        int(self.crop_box[1] * self.scale_factor),
+                        int(self.crop_box[2] * self.scale_factor),
+                        int(self.crop_box[3] * self.scale_factor),
+                    )
             vqueue = self.pipeline.get_by_name("vqueue")
             if vqueue:
                 sink_pad = vqueue.get_static_pad("sink")

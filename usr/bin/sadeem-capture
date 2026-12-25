@@ -1,46 +1,64 @@
 #!/bin/sh
 # Sadeem Capture Instant Launcher
-# Communicates directly with org.sadeem.CaptureHelper inside GNOME Shell for sub-10ms response.
+# Communicates directly with org.sadeem.CaptureHelper inside GNOME Shell for sub-10ms response,
+# and falls back cleanly to xdg-desktop-portal / recorder.py when the extension is unavailable (e.g. KDE Plasma).
+
+_call_helper() {
+    gdbus call --session --dest org.sadeem.CaptureHelper --object-path /org/sadeem/CaptureHelper "$@" >/dev/null 2>&1
+}
+
+_portal_fallback_photo() {
+    python3 -c '
+import sys
+sys.path.insert(0, "/usr/share/sadeem-capture")
+import capture_client
+dest = capture_client.generate_screenshot_path()
+ok = capture_client.CaptureHelperClient()._capture_via_portal(dest, interactive=True)
+if ok:
+    capture_client.copy_image_to_clipboard(dest)
+    print(dest)
+sys.exit(0 if ok else 1)
+'
+}
 
 # 1. Stop recording request
 if [ "$1" = "--stop-recording" ]; then
-    gdbus call --session --dest org.sadeem.CaptureHelper --object-path /org/sadeem/CaptureHelper \
-        --method org.sadeem.CaptureHelper.StopRecording >/dev/null 2>&1
+    _call_helper --method org.sadeem.CaptureHelper.StopRecording && exit 0
+    pkill -INT -f '/usr/share/sadeem-capture/recorder.py' >/dev/null 2>&1
     exit $?
 fi
 
 # 2. Window direct capture request
 if [ "$1" = "--window-id" ] && [ -n "$2" ]; then
-    gdbus call --session --dest org.sadeem.CaptureHelper --object-path /org/sadeem/CaptureHelper \
-        --method org.sadeem.CaptureHelper.CaptureWindowNow "$2" >/dev/null 2>&1
+    _call_helper --method org.sadeem.CaptureHelper.CaptureWindowNow "$2" && exit 0
+    _portal_fallback_photo
     exit $?
 fi
 
 # 3. Direct mode selection
 case "$1" in
     --video)
-        gdbus call --session --dest org.sadeem.CaptureHelper --object-path /org/sadeem/CaptureHelper \
-            --method org.sadeem.CaptureHelper.OpenUI "video" >/dev/null 2>&1
-        exit $?
+        _call_helper --method org.sadeem.CaptureHelper.OpenUI "video" && exit 0
+        exec python3 /usr/share/sadeem-capture/recorder.py --mode screen --cursor
         ;;
     --screen)
-        gdbus call --session --dest org.sadeem.CaptureHelper --object-path /org/sadeem/CaptureHelper \
-            --method org.sadeem.CaptureHelper.OpenUI "screen" >/dev/null 2>&1
+        _call_helper --method org.sadeem.CaptureHelper.OpenUI "screen" && exit 0
+        _portal_fallback_photo
         exit $?
         ;;
     --window)
-        gdbus call --session --dest org.sadeem.CaptureHelper --object-path /org/sadeem/CaptureHelper \
-            --method org.sadeem.CaptureHelper.OpenUI "window" >/dev/null 2>&1
+        _call_helper --method org.sadeem.CaptureHelper.OpenUI "window" && exit 0
+        _portal_fallback_photo
         exit $?
         ;;
     --area|--selection)
-        gdbus call --session --dest org.sadeem.CaptureHelper --object-path /org/sadeem/CaptureHelper \
-            --method org.sadeem.CaptureHelper.OpenUI "selection" >/dev/null 2>&1
+        _call_helper --method org.sadeem.CaptureHelper.OpenUI "selection" && exit 0
+        _portal_fallback_photo
         exit $?
         ;;
 esac
 
-# 4. No arguments or default: Open UI in selection mode
-gdbus call --session --dest org.sadeem.CaptureHelper --object-path /org/sadeem/CaptureHelper \
-    --method org.sadeem.CaptureHelper.OpenUI "" >/dev/null 2>&1
+# 4. No arguments or default: Open UI in selection mode (with portal fallback)
+_call_helper --method org.sadeem.CaptureHelper.OpenUI "" && exit 0
+_portal_fallback_photo
 exit $?
