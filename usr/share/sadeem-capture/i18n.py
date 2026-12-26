@@ -2,12 +2,31 @@
 # -*- coding: utf-8 -*-
 """
 Internationalization and localization for Sadeem Capture (أداة لقطة سديم).
-Supports 10 system languages: ar, en, fr, es, de, tr, ru, pt, it, zh.
+Supports 18 official Sadeem OS languages:
+en, ar, fr, es, de, tr, ru, pt, it, zh, hi, ur, ms, id, fa, ps, uz, tk.
 """
 
+import locale
 import os
 
-SUPPORTED_LANGUAGES = ("ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh")
+SUPPORTED_LANGUAGES = (
+    "en", "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh",
+    "hi", "ur", "ms", "id", "fa", "ps", "uz", "tk",
+)
+RTL_LANGS = frozenset({"ar", "ur", "fa", "ps", "he", "prs"})
+LANG_ALIASES = {"prs": "fa", "fa_af": "fa", "fa-af": "fa"}
+
+
+def _normalize_lang_code(raw):
+    if not raw:
+        return ""
+    token = raw.split(".")[0].split("@")[0].strip().lower()
+    if not token:
+        return ""
+    if token in LANG_ALIASES:
+        return LANG_ALIASES[token]
+    base = token.split("_")[0].split("-")[0]
+    return LANG_ALIASES.get(base, base)
 
 
 def detect_lang():
@@ -15,18 +34,31 @@ def detect_lang():
         val = os.environ.get(var, "")
         if val:
             for item in val.split(":"):
-                code = item.split(".")[0].split("_")[0].split("@")[0].lower()
+                code = _normalize_lang_code(item)
                 if code in SUPPORTED_LANGUAGES:
                     return code
+    try:
+        loc = locale.getlocale()[0]
+        if loc:
+            code = _normalize_lang_code(loc)
+            if code in SUPPORTED_LANGUAGES:
+                return code
+    except Exception:
+        pass
     return "en"
 
 
+get_lang = detect_lang
 LANG = detect_lang()
 
 
 def is_rtl(lang=None):
-    target = (lang or LANG or "en").split(".")[0].split("_")[0].split("@")[0].lower()
-    return target in {"ar", "he", "fa", "ur"}
+    raw = (lang if lang is not None else LANG) or "en"
+    token = raw.split(":")[0].split(".")[0].split("@")[0].strip().lower()
+    if token in LANG_ALIASES:
+        token = LANG_ALIASES[token]
+    base = token.split("_")[0].split("-")[0]
+    return base in RTL_LANGS or LANG_ALIASES.get(base, base) in RTL_LANGS
 
 
 STRINGS = {
@@ -480,13 +512,365 @@ STRINGS = {
         "error_capture_failed": "截屏失败",
         "error_rec_start_failed": "无法开始录屏",
     },
+    "hi": {
+        "app_name": "सदीम कैप्चर",
+        "mode_selection": "चयन",
+        "mode_screen": "स्क्रीन",
+        "mode_window": "विंडो",
+        "tooltip_cursor": "माउस कर्सर शामिल करें",
+        "tooltip_halo": "कर्सर हेलो हाइलाइट",
+        "btn_capture": "कैप्चर करें",
+        "tab_photo": "फ़ोटो",
+        "tab_video": "वीडियो",
+        "video_phase2_note": "वीडियो रिकॉर्डिंग चरण 2 में उपलब्ध होगी",
+        "tooltip_close": "रद्द करें (Esc)",
+        "select_hint": "क्षेत्र चुनने के लिए खींचें, फिर Enter या कैप्चर दबाएँ",
+        "screen_hint": "पूरी स्क्रीन कैप्चर करने के लिए कहीं भी क्लिक करें या कैप्चर दबाएँ",
+        "window_hint": "तुरंत कैप्चर करने के लिए किसी भी विंडो पर क्लिक करें",
+        "toast_copied": "स्क्रीनशॉट सहेजा गया और क्लिपबोर्ड पर कॉपी किया गया",
+        "filename_prefix": "स्क्रीनशॉट",
+        "folder_screenshots": "स्क्रीनशॉट",
+        "folder_recordings": "स्क्रीन रिकॉर्डिंग",
+        "setting_resolution": "रिज़ॉल्यूशन:",
+        "setting_framerate": "फ़्रेम दर:",
+        "setting_codec": "कोडेक:",
+        "res_native": "मूल",
+        "res_1080p": "1080p",
+        "res_720p": "720p",
+        "fps_30": "30 FPS",
+        "fps_60": "60 FPS",
+        "codec_balanced": "संतुलित (H.264)",
+        "codec_compressed": "संपीड़ित (H.265)",
+        "audio_system": "सिस्टम ऑडियो",
+        "audio_mic": "माइक्रोफ़ोन",
+        "audio_device": "माइक्रोफ़ोन डिवाइस",
+        "btn_record": "रिकॉर्ड करें",
+        "btn_stop_record": "रिकॉर्डिंग रोकें",
+        "notif_recorded_title": "वीडियो रिकॉर्डिंग सहेजी गई",
+        "notif_recorded_body": "वीडियो सफलतापूर्वक सहेजा गया ({size}):\n{path}",
+        "rec_in_progress": "रिकॉर्डिंग जारी है...",
+        "stopping_rec": "रिकॉर्डिंग सहेजी जा रही है...",
+        "filename_video_prefix": "सदीम_रिकॉर्डिंग",
+        "hint_recording_shortcuts": "Print: मौन स्क्रीनशॉट | Shift+Print: रिकॉर्डिंग रोकें और सहेजें",
+        "helper_disabled_warning": "सदीम डेस्कटॉप हेल्पर एक्सटेंशन अक्षम है। स्क्रीन कैप्चर के लिए कृपया इसे सक्षम करें।",
+        "error_capture_failed": "स्क्रीन कैप्चर विफल रहा",
+        "error_rec_start_failed": "वीडियो रिकॉर्डिंग शुरू करने में विफल",
+    },
+    "ur": {
+        "app_name": "سدیم کیپچر",
+        "mode_selection": "انتخاب",
+        "mode_screen": "اسکرین",
+        "mode_window": "ونڈو",
+        "tooltip_cursor": "ماؤس کرسر شامل کریں",
+        "tooltip_halo": "کرسر ہالہ نمایاں کریں",
+        "btn_capture": "کیپچر",
+        "tab_photo": "تصویر",
+        "tab_video": "ویڈیو",
+        "video_phase2_note": "ویڈیو ریکارڈنگ مرحلہ 2 میں دستیاب ہوگی",
+        "tooltip_close": "منسوخ کریں (Esc)",
+        "select_hint": "علاقہ منتخب کرنے کے لیے کھینچیں، پھر Enter یا کیپچر دبائیں",
+        "screen_hint": "پوری اسکرین لینے کے لیے کہیں بھی کلک کریں یا کیپچر دبائیں",
+        "window_hint": "فوری کیپچر کرنے کے لیے کسی بھی ونڈو پر کلک کریں",
+        "toast_copied": "اسکرین شاٹ محفوظ اور کلپ بورڈ پر کاپی ہو گیا",
+        "filename_prefix": "اسکرین_شاٹ",
+        "folder_screenshots": "اسکرین شاٹس",
+        "folder_recordings": "اسکرین ریکارڈنگز",
+        "setting_resolution": "ریزولوشن:",
+        "setting_framerate": "فریم ریٹ:",
+        "setting_codec": "کوڈیک:",
+        "res_native": "اصل",
+        "res_1080p": "1080p",
+        "res_720p": "720p",
+        "fps_30": "30 فریم/سیکنڈ",
+        "fps_60": "60 فریم/سیکنڈ",
+        "codec_balanced": "متوازن (H.264)",
+        "codec_compressed": "کمپریسڈ (H.265)",
+        "audio_system": "سسٹم آڈیو",
+        "audio_mic": "مائیکروفون",
+        "audio_device": "مائیکروفون ڈیوائس",
+        "btn_record": "ریکارڈنگ شروع کریں",
+        "btn_stop_record": "ریکارڈنگ روکیں",
+        "notif_recorded_title": "ویڈیو ریکارڈنگ محفوظ ہو گئی",
+        "notif_recorded_body": "ویڈیو کامیابی سے محفوظ ہو گئی ({size}) یہاں:\n{path}",
+        "rec_in_progress": "ریکارڈنگ جاری ہے...",
+        "stopping_rec": "ریکارڈنگ محفوظ کی جا رہی ہے...",
+        "filename_video_prefix": "سدیم_ریکارڈنگ",
+        "hint_recording_shortcuts": "Print: خاموش اسکرین شاٹ | Shift+Print: ریکارڈنگ روکیں اور محفوظ کریں",
+        "helper_disabled_warning": "سدیم ڈیسک ٹاپ ہیلپر ایکسٹینشن غیر فعال ہے۔ درست اسکرین کیپچر کے لیے اسے فعال کریں۔",
+        "error_capture_failed": "اسکرین کیپچر ناکام ہو گیا",
+        "error_rec_start_failed": "ویڈیو ریکارڈنگ شروع کرنے میں ناکامی",
+    },
+    "ms": {
+        "app_name": "Tangkap Sadeem",
+        "mode_selection": "Pilihan",
+        "mode_screen": "Skrin",
+        "mode_window": "Tetingkap",
+        "tooltip_cursor": "Sertakan kursor tetikus",
+        "tooltip_halo": "Sorotan halo kursor",
+        "btn_capture": "Tangkap",
+        "tab_photo": "Foto",
+        "tab_video": "Video",
+        "video_phase2_note": "Rakaman video akan tersedia dalam Fasa 2",
+        "tooltip_close": "Batal (Esc)",
+        "select_hint": "Seret untuk memilih kawasan, kemudian tekan Enter atau Tangkap",
+        "screen_hint": "Klik di mana-mana atau tekan Tangkap untuk merakam seluruh skrin",
+        "window_hint": "Klik mana-mana tetingkap untuk menangkap serta-merta",
+        "toast_copied": "Tangkapan skrin disimpan dan disalin ke papan klip",
+        "filename_prefix": "Tangkapan_Skrin",
+        "folder_screenshots": "Tangkapan Skrin",
+        "folder_recordings": "Rakaman Skrin",
+        "setting_resolution": "Resolusi:",
+        "setting_framerate": "Kadar bingkai:",
+        "setting_codec": "Kodeks:",
+        "res_native": "Asal",
+        "res_1080p": "1080p",
+        "res_720p": "720p",
+        "fps_30": "30 FPS",
+        "fps_60": "60 FPS",
+        "codec_balanced": "Seimbang (H.264)",
+        "codec_compressed": "Mampat (H.265)",
+        "audio_system": "Audio Sistem",
+        "audio_mic": "Mikrofon",
+        "audio_device": "Peranti Mikrofon",
+        "btn_record": "Rakam",
+        "btn_stop_record": "Hentikan Rakaman",
+        "notif_recorded_title": "Rakaman Video Disimpan",
+        "notif_recorded_body": "Video berjaya disimpan ({size}) ke:\n{path}",
+        "rec_in_progress": "Rakaman sedang berlangsung...",
+        "stopping_rec": "Menyimpan rakaman...",
+        "filename_video_prefix": "Rakaman_Sadeem",
+        "hint_recording_shortcuts": "Print: Tangkapan senyap | Shift+Print: Henti & simpan rakaman",
+        "helper_disabled_warning": "Sambungan Sadeem Desktop Helper dinyahdayakan. Sila dayakannya untuk tangkapan skrin.",
+        "error_capture_failed": "Tangkapan skrin gagal",
+        "error_rec_start_failed": "Gagal memulakan rakaman video",
+    },
+    "id": {
+        "app_name": "Tangkapan Sadeem",
+        "mode_selection": "Pilihan",
+        "mode_screen": "Layar",
+        "mode_window": "Jendela",
+        "tooltip_cursor": "Sertakan kursor tetikus",
+        "tooltip_halo": "Sorotan halo kursor",
+        "btn_capture": "Tangkap",
+        "tab_photo": "Foto",
+        "tab_video": "Video",
+        "video_phase2_note": "Perekaman video akan tersedia di Fase 2",
+        "tooltip_close": "Batal (Esc)",
+        "select_hint": "Seret untuk memilih area, lalu tekan Enter atau Tangkap",
+        "screen_hint": "Klik di mana saja atau tekan Tangkap untuk layar penuh",
+        "window_hint": "Klik jendela mana saja untuk menangkap seketika",
+        "toast_copied": "Tangkapan layar disimpan dan disalin ke papan klip",
+        "filename_prefix": "Tangkapan_Layar",
+        "folder_screenshots": "Tangkapan Layar",
+        "folder_recordings": "Rekaman Layar",
+        "setting_resolution": "Resolusi:",
+        "setting_framerate": "Laju bingkai:",
+        "setting_codec": "Kodek:",
+        "res_native": "Asli",
+        "res_1080p": "1080p",
+        "res_720p": "720p",
+        "fps_30": "30 FPS",
+        "fps_60": "60 FPS",
+        "codec_balanced": "Seimbang (H.264)",
+        "codec_compressed": "Terkompresi (H.265)",
+        "audio_system": "Audio Sistem",
+        "audio_mic": "Mikrofon",
+        "audio_device": "Perangkat Mikrofon",
+        "btn_record": "Rekam",
+        "btn_stop_record": "Hentikan Perekaman",
+        "notif_recorded_title": "Rekaman Video Tersimpan",
+        "notif_recorded_body": "Video berhasil disimpan ({size}) di:\n{path}",
+        "rec_in_progress": "Perekaman sedang berlangsung...",
+        "stopping_rec": "Menyimpan rekaman...",
+        "filename_video_prefix": "Rekaman_Sadeem",
+        "hint_recording_shortcuts": "Print: Tangkapan senyap | Shift+Print: Hentikan & simpan rekaman",
+        "helper_disabled_warning": "Ekstensi Sadeem Desktop Helper dinonaktifkan. Silakan aktifkan untuk menangkap layar.",
+        "error_capture_failed": "Gagal menangkap layar",
+        "error_rec_start_failed": "Gagal memulai perekaman video",
+    },
+    "fa": {
+        "app_name": "ثبت صفحه سدیم",
+        "mode_selection": "انتخاب ناحیه",
+        "mode_screen": "صفحه کامل",
+        "mode_window": "پنجره",
+        "tooltip_cursor": "شامل نشانگر ماوس",
+        "tooltip_halo": "هاله برجسته نشانگر",
+        "btn_capture": "ثبت",
+        "tab_photo": "عکس",
+        "tab_video": "ویدیو",
+        "video_phase2_note": "ضبط ویدیو در مرحله ۲ در دسترس خواهد بود",
+        "tooltip_close": "لغو (Esc)",
+        "select_hint": "برای انتخاب ناحیه بکشید، سپس Enter یا دکمه ثبت را بزنید",
+        "screen_hint": "برای ثبت تمام صفحه در هر جا کلیک کنید یا ثبت را بزنید",
+        "window_hint": "برای ثبت فوری روی هر پنجره‌ای کلیک کنید",
+        "toast_copied": "عکس صفحه ذخیره و در کلیپ‌بورد کپی شد",
+        "filename_prefix": "عکس_صفحه",
+        "folder_screenshots": "عکس‌های صفحه",
+        "folder_recordings": "ضبط‌های صفحه",
+        "setting_resolution": "وضوح:",
+        "setting_framerate": "نرخ فریم:",
+        "setting_codec": "کدک:",
+        "res_native": "اصلی",
+        "res_1080p": "1080p",
+        "res_720p": "720p",
+        "fps_30": "۳۰ فریم/ث",
+        "fps_60": "۶۰ فریم/ث",
+        "codec_balanced": "متعادل (H.264)",
+        "codec_compressed": "فشرده (H.265)",
+        "audio_system": "صدای سیستم",
+        "audio_mic": "میکروفون",
+        "audio_device": "دستگاه میکروفون",
+        "btn_record": "شروع ضبط",
+        "btn_stop_record": "توقف ضبط",
+        "notif_recorded_title": "ضبط ویدیو ذخیره شد",
+        "notif_recorded_body": "ویدیو با موفقیت ذخیره شد ({size}) در:\n{path}",
+        "rec_in_progress": "در حال ضبط...",
+        "stopping_rec": "در حال ذخیره ضبط...",
+        "filename_video_prefix": "ضبط_سدیم",
+        "hint_recording_shortcuts": "Print: عکس صفحه بی‌صدا | Shift+Print: توقف و ذخیره ضبط",
+        "helper_disabled_warning": "افزونه Sadeem Desktop Helper غیرفعال است. لطفاً برای ثبت دقیق صفحه آن را فعال کنید.",
+        "error_capture_failed": "ثبت صفحه ناموفق بود",
+        "error_rec_start_failed": "شروع ضبط ویدیو ناموفق بود",
+    },
+    "ps": {
+        "app_name": "د سدیم ثبتوونکی",
+        "mode_selection": "ټاکل شوې برخه",
+        "mode_screen": "پرده",
+        "mode_window": "کړکۍ",
+        "tooltip_cursor": "د موږک نښه شاملول",
+        "tooltip_halo": "د نښې روښانه کړۍ",
+        "btn_capture": "اخيستل",
+        "tab_photo": "انځور",
+        "tab_video": "ویډیو",
+        "video_phase2_note": "د ویډیو ثبتول به په دویم پړاو کې چمتو شي",
+        "tooltip_close": "لغوه کول (Esc)",
+        "select_hint": "د برخې ټاکلو لپاره راکاږئ، بیا Enter یا اخیستل کېکاږئ",
+        "screen_hint": "د بشپړې پردې لپاره هر ځای کلیک وکړئ یا اخیستل کېکاږئ",
+        "window_hint": "د سمدستي اخیستلو لپاره پر هرې کړکۍ کلیک وکړئ",
+        "toast_copied": "سکرین شاټ خوندي او کلېپ بورډ ته کاپي شو",
+        "filename_prefix": "سکرین_شاټ",
+        "folder_screenshots": "سکرین شاټونه",
+        "folder_recordings": "د پردې ثبتونه",
+        "setting_resolution": "کیفیت:",
+        "setting_framerate": "د چوکاټ کچه:",
+        "setting_codec": "کوډیک:",
+        "res_native": "اصلي",
+        "res_1080p": "1080p",
+        "res_720p": "720p",
+        "fps_30": "30 FPS",
+        "fps_60": "60 FPS",
+        "codec_balanced": "متوازن (H.264)",
+        "codec_compressed": "فشرده (H.265)",
+        "audio_system": "د سیسټم غږ",
+        "audio_mic": "مایکروفون",
+        "audio_device": "د مایکروفون وسیله",
+        "btn_record": "ثبت پیل کړئ",
+        "btn_stop_record": "ثبت ودروئ",
+        "notif_recorded_title": "د ویډیو ثبت خوندي شو",
+        "notif_recorded_body": "ویډیو په بریالیتوب سره خوندي شوه ({size}) په:\n{path}",
+        "rec_in_progress": "ثبت روان دی...",
+        "stopping_rec": "ثبت خوندي کېږي...",
+        "filename_video_prefix": "د_سدیم_ثبت",
+        "hint_recording_shortcuts": "Print: غلی سکرین شاټ | Shift+Print: ثبت ودرول او خوندي کول",
+        "helper_disabled_warning": "د Sadeem Desktop Helper شاته تړونکی غير فعال دی. مهرباني وکړئ د پردې ثبتولو لپاره یې فعال کړئ.",
+        "error_capture_failed": "د پردې اخیستل ناکام شول",
+        "error_rec_start_failed": "د ویډیو ثبت پیلول ناکام شول",
+    },
+    "uz": {
+        "app_name": "Sadeem Tasvirga olish",
+        "mode_selection": "Hudud",
+        "mode_screen": "Ekran",
+        "mode_window": "Oyna",
+        "tooltip_cursor": "Sichqoncha kursorini qoʻshish",
+        "tooltip_halo": "Kursor halqa taʼkidlashi",
+        "btn_capture": "Suratga olish",
+        "tab_photo": "Rasm",
+        "tab_video": "Video",
+        "video_phase2_note": "Video yozib olish 2-bosqichda mavjud boʻladi",
+        "tooltip_close": "Bekor qilish (Esc)",
+        "select_hint": "Hududni tanlash uchun torting, soʻng Enter yoki Suratga olish tugmasini bosing",
+        "screen_hint": "Toʻliq ekranni olish uchun istalgan joyga bosing yoki Suratga olishni tanlang",
+        "window_hint": "Darhol suratga olish uchun istalgan oynaga bosing",
+        "toast_copied": "Skrinshot saqlandi va vaqtinchalik xotiraga nusxalandi",
+        "filename_prefix": "Skrinshot",
+        "folder_screenshots": "Skrinshotlar",
+        "folder_recordings": "Ekran yozuvlari",
+        "setting_resolution": "Aniqlik:",
+        "setting_framerate": "Kadr tezligi:",
+        "setting_codec": "Kodek:",
+        "res_native": "Asl",
+        "res_1080p": "1080p",
+        "res_720p": "720p",
+        "fps_30": "30 FPS",
+        "fps_60": "60 FPS",
+        "codec_balanced": "Muvozanatli (H.264)",
+        "codec_compressed": "Siqilgan (H.265)",
+        "audio_system": "Tizim ovozi",
+        "audio_mic": "Mikrofon",
+        "audio_device": "Mikrofon qurilmasi",
+        "btn_record": "Yozib olish",
+        "btn_stop_record": "Yozishni toʻxtatish",
+        "notif_recorded_title": "Video yozuv saqlandi",
+        "notif_recorded_body": "Video muvaffaqiyatli saqlandi ({size}):\n{path}",
+        "rec_in_progress": "Yozib olinmoqda...",
+        "stopping_rec": "Yozuv saqlanmoqda...",
+        "filename_video_prefix": "Sadeem_Yozuv",
+        "hint_recording_shortcuts": "Print: Ovoz­siz skrinshot | Shift+Print: Yozuvni toʻxtatish va saqlash",
+        "helper_disabled_warning": "Sadeem Desktop Helper kengaytmasi oʻchirilgan. Ekranni tasvirga olish uchun uni yoqing.",
+        "error_capture_failed": "Ekranni suratga olishda xatolik",
+        "error_rec_start_failed": "Video yozib olishni boshlab boʻlmadi",
+    },
+    "tk": {
+        "app_name": "Sadeem Ekran ýazgy",
+        "mode_selection": "Saýlama",
+        "mode_screen": "Ekran",
+        "mode_window": "Penjire",
+        "tooltip_cursor": "Syçanjyk kursoryny goş",
+        "tooltip_halo": "Kursor halkasy bilen belle",
+        "btn_capture": "Surat al",
+        "tab_photo": "Surat",
+        "tab_video": "Wideo",
+        "video_phase2_note": "Wideo ýazgysy 2-nji tapgyrda elýeterli bolar",
+        "tooltip_close": "Ýatyr (Esc)",
+        "select_hint": "Zolagy saýlamak üçin süýräň, soňra Enter ýa-da Surat al basyň",
+        "screen_hint": "Doly ekrany almak üçin islän ýeriňize basyň ýa-da Surat al basyň",
+        "window_hint": "Derrew surat almak üçin islän penjiräňize basyň",
+        "toast_copied": "Ekran suraty ýatda saklandy we bufera göçürildi",
+        "filename_prefix": "Ekran_suraty",
+        "folder_screenshots": "Ekran suratlary",
+        "folder_recordings": "Ekran ýazgylary",
+        "setting_resolution": "Durulyk:",
+        "setting_framerate": "Kadr tizligi:",
+        "setting_codec": "Kodek:",
+        "res_native": "Asyl",
+        "res_1080p": "1080p",
+        "res_720p": "720p",
+        "fps_30": "30 FPS",
+        "fps_60": "60 FPS",
+        "codec_balanced": "Deňagramly (H.264)",
+        "codec_compressed": "Gysylan (H.265)",
+        "audio_system": "Ulgam sesi",
+        "audio_mic": "Mikrofon",
+        "audio_device": "Mikrofon enjamy",
+        "btn_record": "Ýazga al",
+        "btn_stop_record": "Ýazgyny duruz",
+        "notif_recorded_title": "Wideo ýazgysy ýatda saklandy",
+        "notif_recorded_body": "Wideo üstünlikli ýatda saklandy ({size}):\n{path}",
+        "rec_in_progress": "Ýazga alynýar...",
+        "stopping_rec": "Ýazgy ýatda saklanýar...",
+        "filename_video_prefix": "Sadeem_Yazgy",
+        "hint_recording_shortcuts": "Print: Sessiz ekran suraty | Shift+Print: Ýazgyny duruz we sakla",
+        "helper_disabled_warning": "Sadeem Desktop Helper giňeltmesi öçürilen. Ekrany dogry almak üçin ony işjeňleşdiriň.",
+        "error_capture_failed": "Ekran suratyny alyp bolmady",
+        "error_rec_start_failed": "Wideo ýazgysyny başlap bolmady",
+    },
 }
 
 
 def t(key, lang=None, **kwargs):
     target_lang = lang if lang in STRINGS else LANG
-    bundle = STRINGS.get(target_lang, STRINGS["ar"])
-    pattern = bundle.get(key) or STRINGS["en"].get(key) or STRINGS["ar"].get(key, key)
+    bundle = STRINGS.get(target_lang, STRINGS["en"])
+    pattern = bundle.get(key) or STRINGS["en"].get(key, key)
     if kwargs:
         try:
             return pattern.format(**kwargs)

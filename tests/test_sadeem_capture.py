@@ -564,8 +564,13 @@ class TestPortalI18nAndSystemIntegration(unittest.TestCase):
         self.assertIn('clear_restore_token("window")', content)
         self.assertIn('if mode != "window":', content)
 
-    def test_translated_settings_in_ten_languages(self):
-        expected_langs = ["ar", "en", "fr", "es", "de", "tr", "ru", "pt", "it", "zh"]
+    def test_translated_settings_in_eighteen_languages(self):
+        expected_langs = [
+            "en", "ar", "fr", "es", "de", "tr", "ru", "pt", "it", "zh",
+            "hi", "ur", "ms", "id", "fa", "ps", "uz", "tk",
+        ]
+        self.assertEqual(set(i18n.SUPPORTED_LANGUAGES), set(expected_langs))
+        self.assertEqual(len(i18n.SUPPORTED_LANGUAGES), 18)
         for lang in expected_langs:
             for k in ("setting_resolution", "setting_framerate", "setting_codec"):
                 self.assertTrue(len(i18n.t(k, lang=lang)) > 0, f"Missing {k} for {lang}")
@@ -573,7 +578,7 @@ class TestPortalI18nAndSystemIntegration(unittest.TestCase):
         self.assertNotEqual(i18n.t("setting_codec", lang="ar"), i18n.t("setting_codec", lang="en"))
         self.assertNotEqual(i18n.t("setting_framerate", lang="fr"), i18n.t("setting_framerate", lang="zh"))
         distinct_res = {i18n.t("setting_resolution", lang=l) for l in expected_langs}
-        self.assertGreaterEqual(len(distinct_res), 8)
+        self.assertGreaterEqual(len(distinct_res), 12)
         self.assertNotEqual(i18n.t("filename_video_prefix", lang="zh"), "Sadeem_Luping")
 
     def test_capture_client_non_gnome_kde_safety(self):
@@ -1080,21 +1085,43 @@ class TestPhase2StabilityCropClipboardAndI18n(unittest.TestCase):
         from unittest.mock import patch
 
         with patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANGUAGE": "fa:en", "LANG": ""}, clear=False):
+            self.assertEqual(i18n.detect_lang(), "fa")
+
+        with patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANGUAGE": "ja:en", "LANG": ""}, clear=False):
             self.assertEqual(i18n.detect_lang(), "en")
 
-        with patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANGUAGE": "", "LANG": "ja_JP.UTF-8"}, clear=False):
+        with patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANGUAGE": "", "LANG": "ja_JP.UTF-8"}, clear=False), \
+             patch("i18n.locale.getlocale", return_value=(None, None)):
             self.assertEqual(i18n.detect_lang(), "en")
 
-        self.assertTrue(i18n.is_rtl("ar"))
-        self.assertTrue(i18n.is_rtl("fa"))
-        self.assertFalse(i18n.is_rtl("fr"))
-        self.assertFalse(i18n.is_rtl("en"))
+        for env_val, expected in (
+            ("prs_AF.UTF-8", "fa"),
+            ("fa_AF.UTF-8", "fa"),
+            ("ps_AF.UTF-8", "ps"),
+            ("hi_IN.UTF-8", "hi"),
+            ("ur_PK.UTF-8", "ur"),
+            ("ms_MY.UTF-8", "ms"),
+            ("id_ID.UTF-8", "id"),
+            ("uz_UZ.UTF-8", "uz"),
+            ("tk_TM.UTF-8", "tk"),
+        ):
+            with patch.dict(os.environ, {"LC_ALL": "", "LC_MESSAGES": "", "LANGUAGE": "", "LANG": env_val}, clear=False):
+                self.assertEqual(i18n.detect_lang(), expected, f"Failed for {env_val}")
+
+        for rtl_code in ("ar", "ur", "fa", "ps", "he", "prs", "fa_AF"):
+            self.assertTrue(i18n.is_rtl(rtl_code), f"{rtl_code} must be RTL")
+        for ltr_code in ("en", "fr", "hi", "ms", "id", "uz", "tk"):
+            self.assertFalse(i18n.is_rtl(ltr_code), f"{ltr_code} must be LTR")
 
         self.assertNotEqual(i18n.t("stopping_rec", lang="fr"), i18n.t("rec_in_progress", lang="fr"))
 
-        base_keys = set(i18n.STRINGS["ar"].keys())
+        en_keys = set(i18n.STRINGS["en"].keys())
+        self.assertEqual(len(i18n.SUPPORTED_LANGUAGES), 18)
         for lang in i18n.SUPPORTED_LANGUAGES:
-            self.assertEqual(set(i18n.STRINGS[lang].keys()), base_keys, f"Key mismatch for {lang}")
+            self.assertEqual(set(i18n.STRINGS[lang].keys()), en_keys, f"Key mismatch for {lang}")
+            for k in en_keys:
+                self.assertTrue(bool(str(i18n.STRINGS[lang][k]).strip()), f"Empty {k} for {lang}")
+            self.assertTrue(i18n.t("notif_recorded_body", lang=lang, size="4.2 MB", path="/tmp/x.mp4"))
 
 
 if __name__ == "__main__":

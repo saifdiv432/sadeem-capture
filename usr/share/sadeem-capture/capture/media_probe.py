@@ -238,12 +238,20 @@ def get_muxer_element():
 # PIPEWIRE / PULSEAUDIO AUDIO DEVICES DISCOVERY
 # ============================================================================
 
+def _tr(key, default):
+    try:
+        import i18n as _i18n
+        return _i18n.t(key)
+    except Exception:
+        return default
+
+
 def get_system_audio_source():
     """Returns the default system output monitor source identifier."""
     # PulseAudio / PipeWire supports @DEFAULT_SINK@.monitor natively
     return {
         "id": "@DEFAULT_SINK@.monitor",
-        "name": "System Audio / صوت النظام",
+        "name": _tr("audio_system", "System Audio"),
         "is_default": True,
         "is_monitor": True,
     }
@@ -357,7 +365,7 @@ def get_connected_microphones():
     if not mics:
         mics.append({
             "id": "@DEFAULT_SOURCE@",
-            "name": "Default Microphone / الميكروفون الافتراضي",
+            "name": _tr("audio_mic", "Microphone"),
             "is_default": True,
             "is_monitor": False,
         })
