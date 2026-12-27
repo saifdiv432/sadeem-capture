@@ -174,10 +174,13 @@ class VideoRecorderApp:
     def run(self) -> int:
         Gst.init(None)
 
-        # Setup destination directory
+        # Setup destination directory (canonical <XDG_VIDEOS_DIR>/Recordings across all locales)
+        try:
+            GLib.reload_user_special_dirs_cache()
+        except Exception:
+            pass
         videos_dir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS) or os.path.expanduser("~/Videos")
-        folder_name = i18n.t("folder_recordings") or "Recordings"
-        recordings_dir = os.path.join(videos_dir, folder_name)
+        recordings_dir = os.path.join(videos_dir, "Recordings")
         os.makedirs(recordings_dir, exist_ok=True)
 
         now_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")

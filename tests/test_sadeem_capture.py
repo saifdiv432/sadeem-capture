@@ -1123,6 +1123,19 @@ class TestPhase2StabilityCropClipboardAndI18n(unittest.TestCase):
                 self.assertTrue(bool(str(i18n.STRINGS[lang][k]).strip()), f"Empty {k} for {lang}")
             self.assertTrue(i18n.t("notif_recorded_body", lang=lang, size="4.2 MB", path="/tmp/x.mp4"))
 
+    def test_canonical_screenshots_and_recordings_dirs_across_all_locales(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for env_lang in ("ar_EG.UTF-8", "en_US.UTF-8", "fr_FR.UTF-8", "ja_JP.UTF-8"):
+                with patch.dict(os.environ, {"LANG": env_lang, "LC_ALL": env_lang}, clear=False), \
+                     patch("capture_client.GLib.get_user_special_dir", return_value=tmp), \
+                     patch("capture.video_recorder.GLib.get_user_special_dir", return_value=tmp):
+                    shot = capture_client.generate_screenshot_path()
+                    rec = video_recorder.generate_recording_path()
+                    self.assertEqual(os.path.dirname(shot), os.path.join(tmp, "Screenshots"))
+                    self.assertEqual(os.path.dirname(rec), os.path.join(tmp, "Recordings"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -398,11 +398,14 @@ class CaptureClient:
 
 
 def generate_screenshot_path() -> str:
+    try:
+        GLib.reload_user_special_dirs_cache()
+    except Exception:
+        pass
     pics_dir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
     if not pics_dir:
         pics_dir = os.path.expanduser("~/Pictures")
-    folder_name = (i18n.t("folder_screenshots") if i18n else None) or "Screenshots"
-    screenshots_dir = os.path.join(pics_dir, folder_name)
+    screenshots_dir = os.path.join(pics_dir, "Screenshots")
     os.makedirs(screenshots_dir, exist_ok=True)
 
     now = datetime.datetime.now()

@@ -306,13 +306,16 @@ def attach_even_crop_caps_probe(
 
 
 def generate_recording_path() -> str:
-    """Generates destination file path in ~/Videos/<localized Recordings folder>."""
+    """Generates destination file path in <XDG_VIDEOS_DIR>/Recordings (canonical across all locales)."""
+    try:
+        GLib.reload_user_special_dirs_cache()
+    except Exception:
+        pass
     videos_dir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS)
     if not videos_dir:
         videos_dir = os.path.expanduser("~/Videos")
-    folder_name = (_capture_i18n.t("folder_recordings") if _capture_i18n else None) or "Recordings"
     prefix = (_capture_i18n.t("filename_video_prefix") if _capture_i18n else None) or "Sadeem_Recording"
-    recordings_dir = os.path.join(videos_dir, folder_name)
+    recordings_dir = os.path.join(videos_dir, "Recordings")
     os.makedirs(recordings_dir, exist_ok=True)
 
     now_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")

@@ -1,5 +1,5 @@
 Name:           sadeem-capture
-Version:        %{?pkg_version}%{!?pkg_version:1.0.4}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.5}
 Release:        1
 Summary:        Sadeem Capture — PipeWire & GStreamer DMA-BUF Screen Recorder and Capture Client
 License:        GPL-3.0-or-later
@@ -60,6 +60,9 @@ install -m 0644 usr/share/sadeem-capture/capture/*.py %{buildroot}%{_datadir}/sa
 %{_datadir}/sadeem-capture/capture/*.py
 
 %changelog
+* Sun Dec 27 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.5-1
+- Always reload XDG user-dirs cache and save to canonical Screenshots and Recordings subfolders across all locales to prevent duplicate localized folders on language switches
+
 * Thu Dec 03 2026 Sadeem OS <saifdiv432@users.noreply.github.com> - 1.0.2-1
 - Fix i18n.t(lang=...) parameter handling and Chinese recording filename prefix
 - Use probed audio encoder and omit DMABuf/vapostproc when use_va_postproc=False
