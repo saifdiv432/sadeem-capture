@@ -13,9 +13,9 @@ import sys
 sys.path.insert(0, "/usr/share/sadeem-capture")
 import capture_client
 dest = capture_client.generate_screenshot_path()
-ok = capture_client.CaptureHelperClient()._capture_via_portal(dest, interactive=True)
+ok = capture_client.CaptureClient()._capture_via_portal(dest, interactive=True)
 if ok:
-    capture_client.copy_image_to_clipboard(dest)
+    capture_client.copy_file_to_clipboard(dest)
     print(dest)
 sys.exit(0 if ok else 1)
 '
