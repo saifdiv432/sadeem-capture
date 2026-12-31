@@ -1,5 +1,5 @@
 Name:           sadeem-capture
-Version:        %{?pkg_version}%{!?pkg_version:1.0.5}
+Version:        %{?pkg_version}%{!?pkg_version:1.0.6}
 Release:        1
 Summary:        Sadeem Capture — PipeWire & GStreamer DMA-BUF Screen Recorder and Capture Client
 License:        GPL-3.0-or-later
